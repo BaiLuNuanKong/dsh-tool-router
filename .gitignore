@@ -1,0 +1,24 @@
+node_modules/
+.cache/
+.runtime/
+.test-home/
+artifacts/
+*.tgz
+
+# Machine-local debugging, profile copies, runtime logs, and session evidence.
+/qa/
+/install-backups/
+/scripts/diagnose-profile.mjs
+/scripts/smoke-desktop-host.mjs
+/scripts/runtime-archive.mjs
+.activation-*/
+.runtime-*/
+.env
+.env.*
+.npmrc
+*.log
+
+# Isolated agent worktrees and host-local planner runtime.
+/.worktrees/
+/.planning/sessions/
+/.planning/**/ledger.ndjson
