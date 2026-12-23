@@ -4,7 +4,7 @@ import { createSkillRouterPage } from './skill-client.mjs';
 const STYLE_ID = 'dsh-tool-router-management-style';
 const styleText = `
 .dmp-page{display:flex;flex-direction:column;gap:14px;max-width:1440px;color:var(--dsw-alias-label-primary,inherit);font:inherit;line-height:1.45}
-.dmp-page *{box-sizing:border-box}.dmp-tabs{display:flex;gap:4px;padding:4px;border:1px solid var(--dsw-alias-line-primary,rgba(128,128,128,.24));border-radius:8px;background:var(--dsw-alias-bg-secondary,rgba(128,128,128,.06))}
+.dmp-page *{box-sizing:border-box}.dmp-tabs{display:flex;flex-wrap:wrap;gap:4px;padding:4px;border:1px solid var(--dsw-alias-line-primary,rgba(128,128,128,.24));border-radius:8px;background:var(--dsw-alias-bg-secondary,rgba(128,128,128,.06))}
 .dmp-tab{min-width:88px;padding:7px 14px;border:0;border-radius:6px;background:transparent;color:inherit;font:inherit;cursor:pointer}.dmp-tab[aria-selected=true]{background:var(--dsw-alias-bg-primary,Canvas);box-shadow:0 1px 3px rgba(0,0,0,.12);font-weight:600}.dmp-tab:focus-visible{outline:2px solid var(--dsw-alias-interactive-primary,#388bfd);outline-offset:2px}
 .dmp-panel{min-width:0}.dmp-panel[hidden]{display:none}.dmp-page .dtr-page,.dmp-page .dsr-page{max-width:none}
 `;
@@ -18,11 +18,15 @@ export function createManagementPage(React, components = {}, toolApi, skillApi) 
   const SkillPage = createSkillRouterPage(React, components, skillApi);
 
   function ManagementPage() {
+    const instanceId = React.useId();
+    const controlId = name => `${instanceId}-${name}`;
     const [activeTab, setActiveTab] = React.useState('tools');
     const toolsTabRef = React.useRef(null);
     const skillsTabRef = React.useRef(null);
+    const mcpTabRef = React.useRef(null);
     const tabs = [
       { id: 'tools', label: '工具', ref: toolsTabRef },
+      { id: 'mcp', label: 'MCP 路由', ref: mcpTabRef },
       { id: 'skills', label: '技能', ref: skillsTabRef },
     ];
 
@@ -40,7 +44,7 @@ export function createManagementPage(React, components = {}, toolApi, skillApi) 
     };
 
     const current = tabs.find(tab => tab.id === activeTab) ?? tabs[0];
-    const style = h('style', { id: STYLE_ID, key: STYLE_ID }, styleText);
+    const style = h('style', { key: STYLE_ID }, styleText);
 
     return h('div', { className: 'dmp-page' },
       style,
@@ -51,9 +55,9 @@ export function createManagementPage(React, components = {}, toolApi, skillApi) 
           type: 'button',
           className: 'dmp-tab',
           role: 'tab',
-          id: `dmp-tab-${tab.id}`,
+          id: controlId(`dmp-tab-${tab.id}`),
           'aria-selected': tab.id === current.id,
-          'aria-controls': `dmp-panel-${tab.id}`,
+          'aria-controls': controlId(tab.id === 'skills' ? 'dmp-panel-skills' : 'dmp-panel-tools'),
           tabIndex: tab.id === current.id ? 0 : -1,
           onClick: () => setActiveTab(tab.id),
           onKeyDown: event => handleKeyDown(event, index),
@@ -61,16 +65,16 @@ export function createManagementPage(React, components = {}, toolApi, skillApi) 
       h('section', {
         className: 'dmp-panel',
         role: 'tabpanel',
-        id: 'dmp-panel-tools',
-        'aria-labelledby': 'dmp-tab-tools',
+        id: controlId('dmp-panel-tools'),
+        'aria-labelledby': controlId(current.id === 'mcp' ? 'dmp-tab-mcp' : 'dmp-tab-tools'),
         tabIndex: 0,
-        hidden: current.id !== 'tools',
-      }, h(ToolPage)),
+        hidden: current.id === 'skills',
+      }, h(ToolPage, { panel: current.id === 'mcp' ? 'mcp' : 'tools' })),
       h('section', {
         className: 'dmp-panel',
         role: 'tabpanel',
-        id: 'dmp-panel-skills',
-        'aria-labelledby': 'dmp-tab-skills',
+        id: controlId('dmp-panel-skills'),
+        'aria-labelledby': controlId('dmp-tab-skills'),
         tabIndex: 0,
         hidden: current.id !== 'skills',
       }, h(SkillPage)));

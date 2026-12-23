@@ -65,6 +65,18 @@ test('Remote contribution uses the current strict descriptor contract', () => {
   assert.equal(skill.result.mode, 'strict');
 });
 
+test('two mounted management pages have distinct IDs and local tab associations', () => {
+  const Page = createManagementPage(React, {}, async () => ({}), async () => ({}));
+  const markup = renderToStaticMarkup(React.createElement(React.Fragment, null,
+    React.createElement(Page), React.createElement(Page)));
+  const ids = Array.from(markup.matchAll(/\bid="([^"]+)"/g), match => match[1]);
+  assert.equal(ids.filter(id => /-dmp-(tab|panel)-/.test(id)).length, 10);
+  assert.equal(new Set(ids).size, ids.length);
+  const targets = Array.from(markup.matchAll(/aria-controls="([^"]+)"/g), match => match[1]);
+  assert.equal(targets.length, 6);
+  assert.ok(targets.every(target => ids.includes(target)));
+});
+
 test('the management page switches between the tool and skill faces in one tabbed page', () => {
   assert.equal(typeof createManagementPage, 'function', 'the merged management page should be available');
 
@@ -82,6 +94,7 @@ test('the management page switches between the tool and skill faces in one tabbe
     },
     useEffect() {},
     useRef(current) { return { current }; },
+    useId() { return 'fixture'; },
     render(Page) { cursor = 0; return Page(); },
   };
   const Page = createManagementPage(fakeReact, {}, async () => ({}), async () => ({}));
@@ -113,7 +126,7 @@ test('the management page switches between the tool and skill faces in one tabbe
     for (const child of Array.isArray(children) ? children : [children]) collectTabs(child);
   };
   collectTabs(tree);
-  assert.deepEqual(tabs.map(tab => tab.props.children), ['工具', '技能']);
+  assert.deepEqual(tabs.map(tab => tab.props.children), ['工具', 'MCP 路由', '技能']);
   assert.equal(tabs[0].props['aria-selected'], true);
   assert.equal(panels.length, 2, 'both pages must stay mounted so switching tabs preserves drafts');
   assert.equal(panels[0].props.hidden, false);
@@ -121,11 +134,70 @@ test('the management page switches between the tool and skill faces in one tabbe
   assert.equal(panels[1].props.hidden, true);
   assert.equal(panels[1].props.children.type.name, 'SkillRouterPage');
 
+  const toolPage = panels[0].props.children.type;
   tabs[1].props.onClick();
+  tree = fakeReact.render(Page);
+  panels = findAll(tree, node => node.props?.role === 'tabpanel');
+  assert.equal(panels[0].props.children.type, toolPage, 'MCP and tools share a single draft');
+  assert.equal(panels[0].props.children.props.panel, 'mcp');
+  assert.equal(panels[0].props['aria-labelledby'], tabs[1].props.id);
+  assert.equal(panels[0].props.hidden, false);
+  tabs[1].props.onKeyDown({ key: 'ArrowRight', preventDefault() {} });
   tree = fakeReact.render(Page);
   panels = findAll(tree, node => node.props?.role === 'tabpanel');
   assert.equal(panels.length, 2);
   assert.equal(panels[0].props.hidden, true);
   assert.equal(panels[1].props.hidden, false);
   assert.equal(panels[1].props.children.type.name, 'SkillRouterPage');
+});
+
+test('session metrics distinguish registration from unavailable declarations', () => {
+  const settings = { routingEnabled: false, budgetBytes: 64000, presets: {}, rerank: {} };
+  const snapshot = { revision: 1, settings, sessions: [
+    { id: '静态加载', toolReason: 'magpie-unverified' },
+    { id: '中文会话', toolReason: 'magpie', oversize: true, registeredBytes: 123, declaredBytes: null },
+  ] };
+  snapshot.tools = [{ name: 'mcp__server__read', mode: 'deferred', hostManaged: true, aliases: [] }];
+  const states = [snapshot, settings, '', false];
+  let cursor = 0;
+  const runtime = { ...React, useState(initial) {
+    return React.useState(cursor < states.length ? states[cursor++] : initial);
+  } };
+  const Page = createToolRouterPage(runtime, {}, async () => snapshot);
+  const markup = renderToStaticMarkup(React.createElement(Page));
+  assert.match(markup, /正在使用 Magpie/);
+  assert.match(markup, /非 MCP 按需 · 检测到 Magpie 配置/);
+  assert.match(markup, /<option value="host" selected="">宿主管理/);
+  assert.doesNotMatch(markup, /已保留宿主工具声明/);
+  assert.match(markup, /是<\/strong><span>超出预算/);
+  assert.match(markup, /123 B<\/strong><span>注册估算/);
+  assert.match(markup, /不可用<\/strong><span>实际声明/);
+  assert.match(markup, /启用非 MCP 工具按需加载/);
+  assert.match(markup, /禁用规则始终生效/);
+});
+
+test('MCP panel reports only this preset, with separate observed costs and current routing policy', () => {
+  const settings = { routingEnabled: true, budgetBytes: 64000, presets: { standard: { tools: {}, groups: [] } }, rerank: {} };
+  const snapshot = { revision: 1, settings, sessions: [
+    { preset: 'other', id: 'OTHER_PRESET_ONLY', mode: 'native' },
+    { preset: 'standard', id: 'current', mode: 'native', mcp: {
+      status: 'auto', shortcuts: ['a', 'b'], batch: true, misaka: true, server: 'hub',
+      last: { count: 4, bytes: 4096, folded: 2, servers: [{ name: 'hub', count: 4, bytes: 4096 }] },
+    } },
+  ] };
+  const states = [snapshot, settings, 'standard', false];
+  let cursor = 0;
+  const runtime = { ...React, useState(initial) {
+    return React.useState(cursor < states.length ? states[cursor++] : initial);
+  } };
+  const Page = createToolRouterPage(runtime, {}, async () => snapshot);
+  const markup = renderToStaticMarkup(React.createElement(Page, { panel: 'mcp' }));
+  assert.match(markup, /自动精简/);
+  assert.match(markup, /仅提示/);
+  assert.match(markup, /宿主管理/);
+  assert.match(markup, /MisakaNet 在 Hub 菜单中可见/);
+  assert.match(markup, /4,096 B/);
+  assert.match(markup, /2 项/);
+  assert.match(markup, /刷新状态/);
+  assert.doesNotMatch(markup, /OTHER_PRESET_ONLY|API Key/);
 });

@@ -6,6 +6,8 @@ import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
 import { createScope } from '@deepseek-ai/dsh-scope';
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { PersistedSessionDataService } from '@deepseek-ai/dsh-session-data-persisted';
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
@@ -19,6 +21,8 @@ try {
 }
 
 async function installRuntimeServices(root) {
+  await root.plugin(PersistedSessionDataService);
+  await root.plugin(SessionProjectionRegistry);
   await root.plugin(SystemPrompt, {});
   await installToolRuntime(root);
   await root.plugin(SkillRegistry);
@@ -56,7 +60,7 @@ test('host plugin module is available for DSH installation', () => {
   assert.equal(typeof host?.apply, 'function', 'host plugin should export apply');
 });
 
-test('host registers the bounded search schema and keeps permission checks server-side', { skip: !host }, async (t) => {
+test('host omits the search tool and keeps permission checks server-side', { skip: !host }, async (t) => {
   const profileDir = await mkdtemp(join(import.meta.dirname, '..', '.skill-router-host-'));
   const root = new Context();
   const calls = [];
@@ -105,7 +109,7 @@ test('host registers the bounded search schema and keeps permission checks serve
       ctx.provide('agents', { list: () => liveAgents });
       ctx.provide('loader', { entries: () => [] });
       ctx.provide('workingDirectory', { async ensure(currentAgent) { return currentAgent.session.header.cwd; } });
-      ctx.root.reflect.accessor('invocation', { get: () => invocation });
+      root.accessor('invocation', { get: () => invocation });
     }
   });
   await root.plugin(host);
@@ -113,21 +117,7 @@ test('host registers the bounded search schema and keeps permission checks serve
   assert.equal(typeof root.get('toolRouter')?.invoke, 'function', 'merged host should keep the tool-router remote');
   assert.equal(typeof root.get('skillRouter')?.invoke, 'function', 'merged host should expose the skill-router remote');
 
-  const tool = root.tools.get('skill_search');
-  assert.ok(tool, 'skill_search should be registered in the native tool registry');
-  assert.deepEqual(tool.parameters.required, ['query']);
-  assert.equal(tool.parameters.properties.query.type, 'string');
-  assert.equal(tool.parameters.properties.limit.type, 'integer');
-  assert.equal(tool.parameters.properties.limit.minimum, 1);
-  assert.equal(tool.parameters.properties.limit.maximum, 10);
-  assert.equal(tool.parameters.properties.cursor.type, 'string');
-
-  const abort = new AbortController();
-  const found = await tool.execute({ query: 'review', limit: 3 }, { agent, signal: abort.signal });
-  assert.equal(found.results[0].name, 'review');
-  assert.equal(calls[0].cwd, agent.session.header.cwd);
-  assert.equal(calls[0].scope, agent);
-  assert.equal(calls[0].signal, abort.signal);
+  assert.equal(root.tools.get('skill_search'), undefined);
 
   const remote = root.get('skillRouter');
   invocation = { peer: { principal: { kind: 'user' } } };
@@ -138,9 +128,11 @@ test('host registers the bounded search schema and keeps permission checks serve
   assert.equal(snapshot.selectedSessionId, 'session-1');
   assert.deepEqual(snapshot.sessions, [{ id: 'session-1', label: 'session-1' }]);
   assert.equal(snapshot.skills[0].name, 'review');
+  assert.equal(calls[0].cwd, agent.session.header.cwd);
+  assert.equal(calls[0].scope, agent);
 });
 
-test('prepended hooks observe settled tools, preserve explicit invocations and ignore the separate tool router conflict', { skip: !host }, async (t) => {
+test('prepended hooks preserve explicit invocations and ignore the separate tool router conflict', { skip: !host }, async (t) => {
   const profileDir = await mkdtemp(join(import.meta.dirname, '..', '.skill-router-hooks-'));
   const root = new Context();
   const snapshotCalls = [];
@@ -184,7 +176,7 @@ test('prepended hooks observe settled tools, preserve explicit invocations and i
         ensureCalls.push({ agent: currentAgent, signal });
         return currentAgent.session.header.cwd ?? 'C:\\initialized';
       } });
-      ctx.root.reflect.accessor('invocation', { get: () => invocation });
+      root.accessor('invocation', { get: () => invocation });
     }
   });
   await root.plugin(host);
@@ -196,25 +188,13 @@ test('prepended hooks observe settled tools, preserve explicit invocations and i
   ensureCalls.length = 0;
   snapshotCalls.length = 0;
 
-  let settledToolsSeen = false;
-  root.on('system-prompt/assemble', async (assembly, _context, next) => {
-    const settled = await next();
-    settledToolsSeen = true;
-    return { ...settled, tools: root.tools.schemas(agent) };
-  });
-  const assembly = await root.events.waterfall(root, 'system-prompt/assemble', { tools: [] }, { scope: agent }, () => Promise.resolve({ tools: root.tools.schemas(agent) }));
-  assert.equal(settledToolsSeen, true);
-  assert.deepEqual(assembly.tools.map(({ name }) => name).sort(), root.tools.schemas(agent).map(({ name }) => name).sort());
-  assert.equal(ensureCalls[0].agent, agent, 'the first assembly initializes the effective cwd before the first pre-step');
-  assert.equal(agent.session.header.cwd, undefined, 'effective cwd comes from the service without directly rewriting the session header');
-
   const explicitInvocation = {
     id: 'explicit-invocation', role: 'user', content: [{ type: 'text', text: '/review' }],
     source: { kind: 'skill-invocation', name: 'review', form: 'instructions' }
   };
   const nativeCatalog = {
-    id: 'native-catalog', role: 'user', content: [{ type: 'text', text: 'native catalog' }],
-    source: { kind: 'skill-catalog', form: 'catalog', entries: [{ name: 'review', description: 'Review code changes.' }] }
+    id: 'native-catalog', role: 'user', content: [{ type: 'text', text: '<available_skills>\n- `review`: Review code changes. Long sentence.\n</available_skills>' }],
+    source: { kind: 'skill-catalog', form: 'catalog', entries: [{ name: 'review', description: 'Review code changes. Long sentence.' }] }
   };
   root.on('agent/pre-step', async (_payload, next) => {
     const decision = await next();
@@ -226,22 +206,21 @@ test('prepended hooks observe settled tools, preserve explicit invocations and i
 
   assert.ok(decision.messages.includes(explicitInvocation), 'explicit /name invocation must survive filtering');
   assert.ok(!decision.messages.includes(nativeCatalog), 'the full native catalog draft should be replaced');
-  assert.equal(decision.messages.find((message) => message.source?.skillRouter === true)?.source.entries[0].name, 'review');
+  assert.equal(decision.messages[0].source.entries[0].description, 'Review code changes.');
+  assert.equal(ensureCalls[0].agent, agent);
   assert.equal(snapshotCalls.at(-1).cwd, 'C:\\initialized', 'native registry snapshot uses the effective cwd established before filtering');
   assert.equal(snapshotCalls.at(-1).scope, agent);
 
   loaderEntries.push({ options: { name: 'dsh-tool-router', id: 'tool-router' }, fiber: { state: 2 } });
-  await root.events.waterfall(root, 'system-prompt/assemble', { tools: [] }, { scope: agent }, () => Promise.resolve({ tools: root.tools.schemas(agent) }));
   const underToolRouter = await root.events.waterfall(root, 'agent/pre-step', {
-    agent, messages: [nativeCatalog], signal: new AbortController().signal
-  }, () => Promise.resolve({ kind: 'accept', messages: [nativeCatalog] }));
-  assert.ok(underToolRouter.messages.some((message) => message.source?.skillRouter === true), 'the existing tool router is not a catalog conflict');
+    agent, messages: [], signal: new AbortController().signal
+  }, () => Promise.resolve({ kind: 'accept', messages: [] }));
+  assert.ok(underToolRouter.messages.some((message) => message.source?.skillRouterScope), 'the existing tool router is not a catalog conflict');
 
   loaderEntries.push({ options: { name: 'dsh-skill-loader', id: 'legacy-skill-loader' }, fiber: { state: 2 } });
-  await root.events.waterfall(root, 'system-prompt/assemble', { tools: [] }, { scope: agent }, () => Promise.resolve({ tools: root.tools.schemas(agent) }));
   const underCatalogConflict = await root.events.waterfall(root, 'agent/pre-step', {
-    agent, messages: [nativeCatalog], signal: new AbortController().signal
-  }, () => Promise.resolve({ kind: 'accept', messages: [nativeCatalog] }));
+    agent, messages: [], signal: new AbortController().signal
+  }, () => Promise.resolve({ kind: 'accept', messages: [] }));
   assert.ok(underCatalogConflict.messages.includes(nativeCatalog), 'a known active catalog controller keeps the native catalog draft');
 });
 
@@ -296,26 +275,16 @@ test('host preserves resolved cwd on registry failure and treats cwd resolution 
         cwdCalls.push(cwd);
         return cwd;
       } });
-      ctx.root.reflect.accessor('invocation', { get: () => invocation });
+      root.accessor('invocation', { get: () => invocation });
     }
   });
   await root.plugin(host);
 
-  const tools = root.tools.schemas(agent);
-  await root.events.waterfall(root, 'system-prompt/assemble', { tools: [] }, { scope: agent }, () => Promise.resolve({ tools }));
-  const searchTool = root.tools.get('skill_search');
-  const first = await searchTool.execute({ query: '', limit: 1 }, { agent });
-  assert.equal(first.results[0].name, 'alpha');
-  assert.equal(typeof first.nextCursor, 'string');
-
-  cwd = 'D:\\other';
-  await root.events.waterfall(root, 'system-prompt/assemble', { tools: [] }, { scope: agent }, () => Promise.resolve({ tools }));
-  const afterMove = await searchTool.execute({ query: '', limit: 1, cursor: first.nextCursor }, { agent });
-  assert.equal(afterMove.status, 'stale_cursor');
-  assert.deepEqual(afterMove.results, []);
-
   invocation = { peer: { principal: { kind: 'owner' } } };
   const remote = root.get('skillRouter');
+  const first = JSON.parse(await remote.invoke('snapshot', JSON.stringify({ sessionId: agent.id })));
+  assert.deepEqual(first.skills.map(skill => skill.name), ['alpha', 'beta']);
+  cwd = 'D:\\other';
   const failedD = JSON.parse(await remote.invoke('snapshot', JSON.stringify({ sessionId: agent.id })));
   assert.equal(failedD.status.active, false);
   assert.equal(failedD.metrics.skillCount, 0);

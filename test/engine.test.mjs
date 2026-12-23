@@ -355,7 +355,7 @@ test('missing router entrypoints disable filtering, while disabled scoped tools 
   assert.equal(engine.assemble(agent, missingLoad), missingLoad);
   assert.equal((await engine.search(agent, {})).failure, 'router_tools_missing');
   assert.equal(engine.load(agent, { name: 'deferred_tool' }).status, 'inactive');
-  assert.equal(engine.guard(agent, 'disabled_tool'), undefined);
+  assert.match(engine.guard(agent, 'disabled_tool'), /disabled/u);
   assert.deepEqual(engine.snapshots()[0].diagnostics, ['router_tools_missing']);
 
   const omitDisabled = [deferred, search, load];
@@ -398,14 +398,14 @@ test('PTC and conflicts fail open and leave router operations inactive', async (
   assert.equal(engine.assemble(agent, catalog), catalog);
   assert.equal((await engine.search(agent, {})).status, 'inactive');
   assert.equal(engine.load(agent, { name: 'deferred_tool' }).status, 'inactive');
-  assert.equal(engine.guard(agent, 'disabled_tool'), undefined);
+  assert.match(engine.guard(agent, 'disabled_tool'), /disabled/u);
 
   mode = 'native';
   conflicts = ['other-router'];
   assert.equal(engine.assemble(agent, catalog), catalog);
   assert.equal((await engine.search(agent, {})).status, 'inactive');
   assert.equal(engine.load(agent, { name: 'deferred_tool' }).status, 'inactive');
-  assert.equal(engine.guard(agent, 'disabled_tool'), undefined);
+  assert.match(engine.guard(agent, 'disabled_tool'), /disabled/u);
 });
 
 test('rerank is bounded to compact first-page candidates and pagination reuses its order', async () => {
@@ -486,4 +486,59 @@ test('rerank main fallback is reported, and cancellation aborts without returnin
   assert.equal(started, true);
   controller.abort();
   await assert.rejects(request, { name: 'AbortError' });
+});
+
+test('local routing preserves official tools and separates registration from capture', () => {
+  const settings = defaultSettings();
+  settings.presets.default = { tools: { blocked: { mode: 'disabled' } }, groups: [] };
+  const agent = {};
+  const catalog = withRouterTools([tool('blocked'), tool('probe_tool'), tool('official_loaded')]);
+  const exempt = new Set(['official_loaded']);
+  let route = { tools: 'passthrough', toolReason: 'disconnected' };
+  const engine = new RouterEngine({
+    getCatalog: () => catalog, getSettings: () => settings,
+    getRoute: () => route, getExempt: () => exempt,
+  });
+  assert.equal(engine.assemble(agent, catalog), catalog);
+  assert.match(engine.guard(agent, 'blocked'), /disabled/u);
+  assert.equal(engine.snapshots()[0].toolReason, 'disconnected');
+  route = { tools: 'local', toolReason: 'available' };
+  settings.routingEnabled = false;
+  assert.equal(engine.assemble(agent, catalog), catalog);
+  assert.match(engine.guard(agent, 'blocked'), /disabled/u);
+  settings.routingEnabled = true;
+  const visible = engine.assemble(agent, catalog);
+  assert.deepEqual(visible.map(t => t.name), ['official_loaded', SEARCH_TOOL, LOAD_TOOL]);
+  assert.equal(engine.guard(agent, 'official_loaded'), undefined);
+  assert.equal(engine.load(agent, { name: 'probe_tool' }).status, 'loaded');
+  exempt.add('probe_tool');
+  assert.deepEqual(engine.snapshots()[0].loaded, []);
+  assert.equal(engine.guard(agent, 'probe_tool'), undefined);
+  assert.equal(engine.snapshots()[0].registeredBytes, Buffer.byteLength(JSON.stringify(catalog.map(({ source, ...schema }) => schema))));
+  assert.equal(engine.snapshots()[0].declaredBytes, null);
+  engine.observeDeclaration(agent, [{ name: '中文' }]);
+  assert.equal(engine.snapshots()[0].declaredBytes, Buffer.byteLength('[{"name":"中文"}]'));
+  engine.markNextStep(agent);
+  engine.assemble(agent, catalog);
+  assert.equal(engine.snapshots()[0].declaredBytes, null);
+});
+
+test('a standalone engine keeps MCP and host-deferred tools visible without a route adapter', async () => {
+  const { engine, catalogs, settings } = harness();
+  const agent = { id: 'standalone' };
+  const mcp = tool('mcp__demo__plain');
+  const native = { ...tool('native_late'), deferLoading: true };
+  const tools = withRouterTools([mcp, native, tool('other')]);
+  catalogs.set(agent.id, tools);
+  const visible = () => engine.assemble(agent, { tools, contexts: [] }).tools;
+  engine.beginStep(agent);
+  assert.ok(visible().includes(mcp));
+  assert.ok(visible().includes(native));
+  assert.deepEqual((await engine.search(agent)).results.map(t => t.name), ['other']);
+  assert.equal(engine.guard(agent, mcp.name), undefined);
+  assert.equal(engine.load(agent, { name: mcp.name }).status, 'already_loaded');
+  settings.presets.default = { tools: { [mcp.name]: { mode: 'disabled', aliases: [] } } };
+  engine.beginStep(agent);
+  assert.ok(!visible().includes(mcp));
+  assert.match(engine.guard(agent, mcp.name), /disabled/i);
 });

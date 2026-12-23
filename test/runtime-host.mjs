@@ -1,45 +1,35 @@
 import ToolRuntime from '@deepseek-ai/dsh-tools';
+import * as NativeRegistry from '@deepseek-ai/dsh-tool-registry-native';
+import { PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc';
 
 export async function installToolRuntime(ctx) {
   const fiber = ctx.plugin(ToolRuntime, {});
   await fiber;
-  const tools = fiber.ctx.get('tools');
-  if (typeof tools.setExecutor === 'function') {
-    const { NativeToolExecutor } = await import('@deepseek-ai/dsh-tool-executor-native');
-    tools.setExecutor(new NativeToolExecutor(fiber.ctx));
-  }
-  return tools;
+  await ctx.plugin(NativeRegistry, {});
+  return fiber.ctx.get('tools');
 }
 
 export async function selectPtcToolExecutor(ctx) {
   await ctx.plugin({
     name: 'skill-router-test-ptc-mode',
     inject: ['tools', 'systemPrompt'],
-    async apply(scopedCtx) {
-      // The scenario only asks the PTC schema projector for an ordinary
-      // model request; it never executes run_code.
-      scopedCtx.provide('ptcRuntime', { language: 'typescript', programFormat: 'function-body' });
-      if (typeof scopedCtx.tools.setExecutor !== 'function') {
-        return scopedCtx.tools.presentAs('ptc');
-      }
-
-      const { PtcExecutor } = await import('@deepseek-ai/dsh-tool-executor-ptc');
-      scopedCtx.tools.setExecutor(new PtcExecutor(scopedCtx));
+    apply(scopedCtx) {
+      // Schema-only fixture. No program is executed.
+      new PtcToolRegistry(scopedCtx, {
+        name: 'run_code', host: 'bound',
+        runtime: { language: 'typescript', programFormat: 'function-body' },
+      }).mountRoot();
     },
   });
 }
 
 export async function executeToolCall(ctx, { callId, name, args, agent, signal = new AbortController().signal }) {
-  if (typeof ctx.tools.setExecutor === 'function') {
-    const batch = await ctx.tools.execute({
-      calls: [{ type: 'tool-call', id: callId, name, arguments: JSON.stringify(args) }],
-      agent,
-      signal,
-    });
-    const settled = batch.results.find(result => result.callId === callId);
-    if (!settled) throw new Error(`tool batch did not return call ${callId}`);
-    return settled.result;
-  }
-
-  return ctx.tools.execute({ callId, name, arguments: args, agent, signal });
+  const batch = await ctx.tools.execute({
+    calls: [{ type: 'tool-call', id: callId, name, arguments: JSON.stringify(args) }],
+    agent,
+    signal,
+  });
+  const settled = batch.results.find(result => result.callId === callId);
+  if (!settled) throw new Error(`tool batch did not return call ${callId}`);
+  return settled.result;
 }

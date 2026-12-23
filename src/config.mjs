@@ -2,9 +2,9 @@ import { readFileSync } from 'node:fs';
 import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
-export const CORE_TOOLS = new Set(['read', 'read_file', 'write', 'write_file', 'edit', 'edit_file', 'apply_patch', 'bash', 'pwsh', 'glob', 'grep', 'web_search', 'web_fetch', 'skill', 'skill_search', 'ask_user_question', 'ops_bash', 'ops_read_files', 'ops_grep', 'ops_glob', 'ops_inspect_local_file', 'working_directory', 'tool_router_search', 'tool_router_load']);
+export const CORE_TOOLS = new Set(['read', 'read_file', 'write', 'write_file', 'edit', 'edit_file', 'apply_patch', 'bash', 'pwsh', 'glob', 'grep', 'web_search', 'web_fetch', 'skill', 'ask_user_question', 'ops_bash', 'ops_read_files', 'ops_grep', 'ops_glob', 'ops_inspect_local_file', 'working_directory', 'tool_router_search', 'tool_router_load']);
 export const isCoreTool = name => CORE_TOOLS.has(name);
-export const defaultSettings = () => ({ version: 1, budgetBytes: 128 * 1024, rerank: { enabled: false, endpoint: '', model: '', timeoutMs: 3000 }, presets: {} });
+export const defaultSettings = () => ({ version: 1, routingEnabled: true, budgetBytes: 128 * 1024, rerank: { enabled: false, endpoint: '', model: '', timeoutMs: 3000 }, presets: {} });
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 function fields(value, allowed, label) {
   if (!object(value) || Object.keys(value).some(key => !allowed.includes(key))) throw new Error(`${label} 包含无效字段`);
@@ -14,8 +14,10 @@ function text(value, label, max = 500) {
   return value.trim();
 }
 export function normalizeSettings(input = defaultSettings()) {
-  fields(input, ['version', 'budgetBytes', 'rerank', 'presets'], '设置');
+  fields(input, ['version', 'routingEnabled', 'budgetBytes', 'rerank', 'presets'], '设置');
   if (input.version !== 1) throw new Error('不支持的配置版本');
+  const { routingEnabled = true } = input;
+  if (typeof routingEnabled !== 'boolean') throw new Error('本地备选工具开关无效');
   if (!Number.isSafeInteger(input.budgetBytes) || input.budgetBytes < 1024 || input.budgetBytes > 16 * 1024 * 1024) throw new Error('预算须为 1 KiB 至 16 MiB 的整数');
   const rerank = input.rerank;
   fields(rerank, ['enabled', 'endpoint', 'model', 'timeoutMs'], 'rerank');
@@ -33,7 +35,9 @@ export function normalizeSettings(input = defaultSettings()) {
   const presets = Object.create(null);
   for (const [id, policy] of Object.entries(input.presets)) {
     if (!id || id.length > 300) throw new Error('预设标识无效');
-    fields(policy, ['tools', 'groups'], '预设策略');
+    fields(policy, ['tools', 'groups', 'magpieMode'], '预设策略');
+    const { magpieMode = 'auto' } = policy;
+    if (!['auto', 'guide', 'host'].includes(magpieMode)) throw new Error('Magpie 路由方式无效');
     if (!object(policy.tools) || !Array.isArray(policy.groups)) throw new Error('工具或分组设置无效');
     const groups = policy.groups.map(group => {
       fields(group, ['id', 'name', 'description'], '分组');
@@ -52,9 +56,9 @@ export function normalizeSettings(input = defaultSettings()) {
       if (group && !groups.some(g => g.id === group)) throw new Error('工具引用了不存在的分组');
       tools[name] = { mode: name.startsWith('tool_router_') ? 'eager' : setting.mode, ...(group ? { group } : {}), aliases: [...new Set(setting.aliases.map(a => a.trim()).filter(Boolean))] };
     }
-    presets[id] = { tools, groups };
+    presets[id] = { tools, groups, ...(magpieMode === 'auto' ? {} : { magpieMode }) };
   }
-  return { version: 1, budgetBytes: input.budgetBytes, rerank: { enabled: rerank.enabled, endpoint, model, timeoutMs: rerank.timeoutMs }, presets };
+  return { version: 1, routingEnabled, budgetBytes: input.budgetBytes, rerank: { enabled: rerank.enabled, endpoint, model, timeoutMs: rerank.timeoutMs }, presets };
 }
 export const policyFor = (settings, presetId) => settings.presets[presetId] ?? { tools: {}, groups: [] };
 

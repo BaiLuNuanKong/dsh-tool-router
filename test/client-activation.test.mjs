@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { SkillConfigStore } from '../src/skill-config.mjs';
+import { ConfigStore } from '../src/config.mjs';
 import { runInNewContext } from 'node:vm';
 import { Context, Service } from '@deepseek-ai/cordis';
 import { apply as applyRemote } from '@deepseek-ai/dsh-api-gateway/client';
@@ -29,9 +32,9 @@ async function loadPackedClient() {
   return client;
 }
 
-async function createHarness({ failRegistration = false } = {}) {
+async function createHarness({ failRegistration = false, hasSettingsSection = true } = {}) {
   const root = new Context();
-  let registered;
+  const registered = new Map();
   const calls = [];
   await root.plugin({ apply(ctx) {
     new TypertRegistry(ctx);
@@ -52,25 +55,28 @@ async function createHarness({ failRegistration = false } = {}) {
     }
     class Slots extends Service {
       constructor() { super(ctx, 'slots'); }
-      inject(key, callback) { return this.ctx.effect(callback, `fixture slots.inject(${key})`); }
+      inject(key, callback) {
+        if (key === 'settings.section' && !hasSettingsSection) return () => {};
+        return this.ctx.effect(callback, `fixture slots.inject(${key})`);
+      }
       register(options, Page) {
         if (failRegistration) {
           assert.equal(typeof root.get('remote.skillRouter')?.invoke, 'function', 'both namespaces must mount before page registration');
           throw new Error('slot registration failed');
         }
         const value = { options, Page };
-        registered = value;
-        return () => { if (registered === value) registered = undefined; };
+        registered.set(options.name, value);
+        return () => { if (registered.get(options.name) === value) registered.delete(options.name); };
       }
     }
     new Connection();
     new Slots();
   } });
   await root.plugin({ inject: ['typert', 'connection'], apply: applyRemote });
-  return { root, calls, get registered() { return registered; } };
+  return { root, calls, registered };
 }
 
-test('packed client mounts both management namespaces and registers one settings page', { timeout: 5000 }, async () => {
+test('packed client mounts both management namespaces and shares the page between two entrances', { timeout: 5000 }, async () => {
   const client = await loadPackedClient();
   assert.equal(typeof client?.apply, 'function', 'build should expose a Cordis client plugin');
   const harness = await createHarness();
@@ -81,10 +87,14 @@ test('packed client mounts both management namespaces and registers one settings
 
     const pluginFiber = root.plugin(client);
     await pluginFiber;
-    assert.equal(harness.registered?.options.name, 'plugins.bundle.config');
-    assert.equal(harness.registered?.options.key, 'dsh-tool-router');
-    assert.equal(harness.registered?.options.id, 'dsh-tool-router');
-    assert.equal(typeof harness.registered?.Page, 'function');
+    const pluginSettings = harness.registered.get('plugins.bundle.config');
+    const settingsSection = harness.registered.get('settings.section');
+    assert.equal(pluginSettings?.options.key, 'dsh-tool-router');
+    assert.equal(pluginSettings?.options.id, 'dsh-tool-router');
+    assert.equal(typeof pluginSettings?.Page, 'function');
+    assert.equal(settingsSection?.options.id, 'dsh-tool-router');
+    assert.equal(settingsSection?.options.label, '工具与技能路由');
+    assert.equal(settingsSection?.Page, pluginSettings.Page);
     assert.equal(typeof root.get('remote.toolRouter')?.invoke, 'function');
     assert.equal(typeof root.get('remote.skillRouter')?.invoke, 'function');
 
@@ -106,9 +116,22 @@ test('packed client mounts both management namespaces and registers one settings
 
     await consumer.dispose();
     await pluginFiber.dispose();
-    assert.equal(harness.registered, undefined);
+    assert.equal(harness.registered.size, 0);
     assert.equal(root.get('remote.toolRouter'), undefined);
     assert.equal(root.get('remote.skillRouter'), undefined);
+  } finally {
+    await root.fiber.dispose();
+  }
+});
+
+test('without settings navigation the packed client still registers the Plugins entry', { timeout: 5000 }, async () => {
+  const client = await loadPackedClient();
+  const { root, registered } = await createHarness({ hasSettingsSection: false });
+  try {
+    await root.plugin(client);
+    assert.deepEqual([...registered.keys()], ['plugins.bundle.config']);
+    assert.equal(typeof root.get('remote.toolRouter')?.invoke, 'function');
+    assert.equal(typeof root.get('remote.skillRouter')?.invoke, 'function');
   } finally {
     await root.fiber.dispose();
   }
@@ -123,5 +146,32 @@ test('packed client removes both namespaces when the shared page slot fails to r
     assert.equal(root.get('remote.skillRouter'), undefined);
   } finally {
     await root.fiber.dispose();
+  }
+});
+
+test('two clients read each other’s saved routing settings and reject stale revisions', async t => {
+  const dir = await mkdtemp(join(import.meta.dirname, '.clients-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const tools = new ConfigStore(dir);
+  const skills = new SkillConfigStore(dir);
+  const bind = store => ({
+    async invoke(method, payload) {
+      const { settings, expectedRevision } = JSON.parse(payload);
+      if (method === 'save') await store.replace(settings, expectedRevision);
+      return { ok: true, value: JSON.stringify({ revision: store.revision, settings: store.settings }) };
+    }
+  });
+  const remote = { toolRouter: bind(tools), skillRouter: bind(skills) };
+  for (const [create, patch] of [
+    [createManagementApi, { routingEnabled: false }],
+    [createSkillManagementApi, { enabled: false, maxChars: 28, budget: 880, pinnedSkills: ['审阅'] }],
+  ]) {
+    const first = create(remote);
+    const second = create(remote);
+    const { revision, settings } = await first('snapshot');
+    const update = { expectedRevision: revision, settings: { ...settings, ...patch } };
+    await second('save', update);
+    assert.deepEqual(await first('snapshot'), { revision: revision + 1, settings: update.settings });
+    await assert.rejects(first('save', update), /修改|changed/);
   }
 });

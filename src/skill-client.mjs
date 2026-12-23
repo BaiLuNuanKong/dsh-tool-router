@@ -15,7 +15,9 @@ const styleText = `
 
 const text = (value) => typeof value === 'string' ? value : '';
 const normalizeSettings = (settings) => ({
-  enabled: settings?.enabled === true,
+  enabled: settings?.enabled ?? true,
+  maxChars: settings?.maxChars ?? 80,
+  budget: settings?.budget ?? 4096,
   pinnedSkills: Array.isArray(settings?.pinnedSkills)
     ? settings.pinnedSkills.filter((name) => typeof name === 'string' && name.trim()).map((name) => name.trim()).filter((name, index, all) => all.indexOf(name) === index)
     : []
@@ -23,23 +25,29 @@ const normalizeSettings = (settings) => ({
 const sameSettings = (left, right) => {
   const a = normalizeSettings(left);
   const b = normalizeSettings(right);
-  return a.enabled === b.enabled && a.pinnedSkills.length === b.pinnedSkills.length && a.pinnedSkills.every((name, index) => name === b.pinnedSkills[index]);
+  return a.enabled === b.enabled && a.maxChars === b.maxChars && a.budget === b.budget && a.pinnedSkills.length === b.pinnedSkills.length && a.pinnedSkills.every((name, index) => name === b.pinnedSkills[index]);
 };
-const formatBytes = (value) => `${Number.isFinite(value) && value >= 0 ? Math.round(value).toLocaleString() : 0} B`;
+const formatBytes = value => Number.isFinite(value) && value >= 0 ? `${value.toLocaleString()} B` : '不可用';
 
-const reasonText = (reason) => ({
-  active: '已启用检索目录；模型可先搜索候选，再调用原生技能加载。',
-  disabled: '技能目录选择器未启用。',
-  mode: '当前会话使用 PTC，已按原生方式运行。',
-  'mode-unknown': '当前工具展示方式尚无法识别，已保留原生技能目录；下一次装配后重试。',
-  'mode-unavailable': '当前没有可用的工具展示方式，已保留原生技能目录。',
-  conflict: '检测到其他技能目录控制器，已按原生方式运行。',
-  'tools-unavailable': '检索入口未常驻。若正在使用工具路由器，请将 skill_search 和 skill 设为 Eager。',
-  incomplete: '技能目录暂未完整，当前保留上次可用目录并稍后重试。',
-  unavailable: '暂时无法读取技能目录，当前按原生方式运行。',
-  'config-error': '设置文件无法读取，当前暂用默认值；保存后会尝试重写设置。',
-  'no-session': '没有活跃参考会话。先运行一个会话读取目录；现有常驻项仍会保留。'
-})[reason] ?? '当前会话按原生方式运行。';
+const reasonText = reason => ({
+  disabled: '已关闭', conflict: '路由冲突', ptc: '正在使用 PTC', magpie: '正在使用 Magpie',
+  absent: '本地精简', 'config-error': '无法读取配置', 'no-session': '暂无会话',
+  remote: '远程工作目录，保留原生目录', source: '来源未确认，保留原生目录',
+  incomplete: '目录不完整，保留原生目录', unavailable: '无法读取目录，保留原生目录'
+})[reason] ?? '暂时无法判断路由状态';
+
+function routeStatus(status) {
+  if (status.active) return '已启用 · ' + reasonText(status.reason);
+  const base = reasonText(status.detail ?? status.reason);
+  const issue = status.sourceIssue;
+  if (status.detail !== 'source' || !issue) return base;
+  const reason = ({
+    metadata: '缺少来源信息', remote: '资源位于远程主机', directory: '仅提供资源目录，无法核验技能文件',
+    missingPath: '缺少技能文件路径', unresolved: '无法解析文件路径', layout: '无法识别聚合目录结构',
+    routerRoot: '无法解析路由目录',
+  })[issue.reason] ?? '来源信息不足';
+  return base + '。' + (issue.provider === 'other' ? '未知提供方' : issue.provider) + ' · ' + reason;
+}
 
 export function createSkillRouterPage(React, components, api) {
   if (!React?.createElement || typeof React.useState !== 'function' || typeof api !== 'function') {
@@ -48,11 +56,12 @@ export function createSkillRouterPage(React, components, api) {
 
   const h = React.createElement;
   const Button = components?.Button;
-  const Checkbox = components?.Checkbox;
   const Input = components?.Input;
   const Switch = components?.Switch;
 
   function SkillRouterPage() {
+    const instanceId = React.useId();
+    const controlId = name => `${instanceId}-${name}`;
     const [snapshot, setSnapshot] = React.useState(null);
     const [draft, setDraft] = React.useState(null);
     const [selectedSessionId, setSelectedSessionId] = React.useState('');
@@ -190,9 +199,7 @@ export function createSkillRouterPage(React, components, api) {
       if (!term) return true;
       return [skill.name, skill.description, skill.whenToUse].some((value) => text(value).toLocaleLowerCase().includes(term));
     });
-    const pinnedSkills = draft?.pinnedSkills ?? [];
-    const knownNames = new Set(skills.map((skill) => skill.name));
-    const missingPins = pinnedSkills.filter((name) => !knownNames.has(name));
+    const validLimits = [draft?.maxChars, draft?.budget].every(n => Number.isSafeInteger(n) && n > 0);
     const status = snapshot?.status ?? { active: false, reason: 'no-session' };
     const metrics = snapshot?.metrics ?? {};
 
@@ -204,54 +211,49 @@ export function createSkillRouterPage(React, components, api) {
       ? h(Input, props)
       : h('input', { ...props, className: `dsr-native-input ${props.className ?? ''}` });
 
-    const renderCheckbox = (name, checked, onChange, disabled = false) => Checkbox
-      ? h(Checkbox, { checked, disabled, label: name, onChange })
-      : h('label', { className: 'dsr-row' }, h('input', { className: 'dsr-pin', type: 'checkbox', checked, disabled, onChange: (event) => onChange(event.target.checked) }), h('span', null, name));
+    const limitInput = (key, label) => h('label', { className: 'dsr-field', htmlFor: controlId(key) },
+      h('span', null, label), renderInput({
+        id: controlId(key), type: 'number', min: 1, max: Number.MAX_SAFE_INTEGER, step: 1,
+        value: draft[key], disabled: saving,
+        onChange: event => {
+          const value = event.target.value;
+          updateDraft(current => ({ ...current, [key]: value === '' ? '' : Number(value) }));
+        }
+      }));
 
     const enabledControl = draft ? (Switch
       ? h(Switch, {
         checked: draft.enabled,
         disabled: saving,
-        label: '启用技能目录检索',
+        label: '启用技能路由',
         onChange: (enabled) => updateDraft((current) => ({ ...current, enabled }))
       })
       : h('label', { className: 'dsr-row' }, h('input', {
         type: 'checkbox', checked: draft.enabled, disabled: saving, role: 'switch',
         onChange: (event) => updateDraft((current) => ({ ...current, enabled: event.target.checked }))
-      }), h('span', null, '启用技能目录检索'))) : null;
+      }), h('span', null, '启用技能路由'))) : null;
 
     const skillRows = filteredSkills.map((skill) => {
-      const checked = pinnedSkills.includes(skill.name);
-      const toggle = (next) => updateDraft((current) => ({
-        ...current,
-        pinnedSkills: next
-          ? [...current.pinnedSkills, skill.name]
-          : current.pinnedSkills.filter((name) => name !== skill.name)
-      }));
       return h('div', { className: 'dsr-skill', key: skill.name },
-        h('input', {
-          className: 'dsr-pin', type: 'checkbox', checked, disabled: !draft || saving,
-          'aria-label': `常驻 ${skill.name}`, onChange: (event) => toggle(event.target.checked)
-        }),
         h('div', { className: 'dsr-skill-main' },
           h('span', { className: 'dsr-skill-name' }, skill.name),
           skill.description ? h('span', { className: 'dsr-skill-description' }, skill.description) : null,
           skill.whenToUse ? h('span', { className: 'dsr-skill-when' }, `适用时机：${skill.whenToUse}`) : null));
     });
 
-    const style = h('style', { id: STYLE_ID, key: STYLE_ID }, styleText);
+    const style = h('style', { key: STYLE_ID }, styleText);
 
     return h('main', { className: 'dsr-page' },
       style,
       h('header', { className: 'dsr-header' },
         h('div', null,
-          h('h1', { className: 'dsr-title' }, '技能目录检索'),
-          h('p', { className: 'dsr-intro' }, '先按需搜索技能摘要，再由原生 skill 工具加载正文。常驻项只显示简短说明，不会自动载入技能内容。')),
-        h('label', { className: 'dsr-field', htmlFor: 'dsr-reference-session' },
+          h('h1', { className: 'dsr-title' }, '技能路由'),
+          h('p', { className: 'dsr-intro' }, '列出全部技能名称，并用每项技能说明的第一句话作为摘要。')),
+        h('label', { className: 'dsr-field', htmlFor: controlId('dsr-reference-session') },
           h('span', null, '参考会话'),
           sessions.length
             ? h('select', {
-              id: 'dsr-reference-session', className: 'dsr-select', value: selectedSessionId,
+              id: controlId('dsr-reference-session'), className: 'dsr-select', value: selectedSessionId,
               disabled: saving, onChange: handleSessionChange,
               'aria-label': '参考会话'
             }, sessions.map((session) => h('option', { key: session.id, value: session.id }, session.label || session.id)))
@@ -264,47 +266,43 @@ export function createSkillRouterPage(React, components, api) {
           useButton('重新读取并放弃草稿', () => void loadSnapshot(selectedSessionRef.current, { discardDraft: true }), loading || saving))) : null,
       loading && !snapshot ? h('section', { className: 'dsr-panel', role: 'status' }, '正在读取技能目录和设置…') : null,
       snapshot && draft ? h(React.Fragment, null,
-        h('section', { className: 'dsr-panel dsr-stack', 'aria-labelledby': 'dsr-enable-title' },
+        h('section', { className: 'dsr-panel dsr-stack', 'aria-labelledby': controlId('dsr-enable-title') },
           h('div', { className: 'dsr-row', style: { justifyContent: 'space-between' } },
-            h('h2', { id: 'dsr-enable-title' }, '目录检索'),
-            h('span', { className: 'dsr-muted' }, `常驻 ${pinnedSkills.length} 项`)),
+            h('h2', { id: controlId('dsr-enable-title') }, '摘要设置')),
           enabledControl,
-          h('p', { className: `dsr-message${status.active ? '' : ' dsr-warning'}`, role: 'status' }, reasonText(status.reason)),
-          sessions.length === 0 ? h('p', { className: 'dsr-help' }, '先启动一个会话读取当前技能目录；保存的常驻项会继续保留。') : null,
+          h('div', { className: 'dsr-grid' }, limitInput('maxChars', '每条摘要上限（码点）'), limitInput('budget', '技能目录总预算（码点）')),
+          !validLimits ? h('p', { role: 'alert' }, '请输入正安全整数。') : null,
+          h('p', { className: 'dsr-help' }, '预算仅计摘要。每条摘要最低缩到 16 个码点，若单条上限更低则取该上限。仍超出时保留全部名称。'),
+          status.pendingRefresh ? h('p', { role: 'status' }, '目录待刷新') : null,
+          metrics.overBudget ? h('p', { role: 'status' }, '已超出预算') : null,
+          h('p', { className: `dsr-message${status.active ? '' : ' dsr-warning'}`, role: 'status' }, routeStatus(status)),
+          sessions.length === 0 ? h('p', { className: 'dsr-help' }, '先启动一个会话读取当前技能目录。') : null,
           h('p', { className: 'dsr-help' }, '设置立即写入当前 profile，新建步骤生效。已存在的聊天记录和其中已加载的技能正文不会追溯缩短。')),
-        h('section', { className: 'dsr-panel dsr-stack', 'aria-labelledby': 'dsr-pins-title' },
+        h('section', { className: 'dsr-panel dsr-stack', 'aria-labelledby': controlId('dsr-skills-title') },
           h('div', { className: 'dsr-row', style: { justifyContent: 'space-between' } },
-            h('h2', { id: 'dsr-pins-title' }, '常驻技能摘要'),
-            h('span', { className: 'dsr-muted' }, `${pinnedSkills.length} 项已选`)),
-          h('label', { className: 'dsr-field', htmlFor: 'dsr-skill-search' },
+            h('h2', { id: controlId('dsr-skills-title') }, '可用技能'),
+            h('span', { className: 'dsr-muted' }, `${skills.length} 项`)),
+          h('label', { className: 'dsr-field', htmlFor: controlId('dsr-skill-search') },
             h('span', null, '搜索技能'),
             renderInput({
-              id: 'dsr-skill-search', type: 'search', value: query, placeholder: '名称、说明或适用时机',
+              id: controlId('dsr-skill-search'), type: 'search', value: query, placeholder: '名称、说明或适用时机',
               onChange: (event) => setQuery(event.target.value), 'aria-label': '搜索技能'
             })),
-          missingPins.length ? h('div', { className: 'dsr-message dsr-warning', role: 'status' },
-            h('div', null, '以下常驻项不在当前参考会话目录中，仍会随配置保存：'),
-            h('div', { className: 'dsr-stack', style: { marginTop: '7px' } },
-              missingPins.map((name) => h('div', { key: name },
-                renderCheckbox(name, true, (checked) => updateDraft((current) => ({
-                  ...current,
-                  pinnedSkills: checked ? current.pinnedSkills : current.pinnedSkills.filter((item) => item !== name)
-                })), saving))))) : null,
           skills.length
             ? filteredSkills.length
               ? h('div', { className: 'dsr-skills' }, skillRows)
               : h('p', { className: 'dsr-help' }, '没有符合搜索条件的技能。')
-            : h('p', { className: 'dsr-help' }, sessions.length ? '当前参考会话没有可用于模型检索的技能。' : '运行会话后，此处会显示其当前可检索技能。')),
-        h('section', { className: 'dsr-panel dsr-stack', 'aria-labelledby': 'dsr-metrics-title' },
-          h('h2', { id: 'dsr-metrics-title' }, 'UTF-8 字节统计'),
+            : h('p', { className: 'dsr-help' }, sessions.length ? '当前参考会话没有可用技能。' : '运行会话后，此处会显示可用技能。')),
+        h('section', { className: 'dsr-panel dsr-stack', 'aria-labelledby': controlId('dsr-metrics-title') },
+          h('h2', { id: controlId('dsr-metrics-title') }, 'UTF-8 字节统计'),
           h('div', { className: 'dsr-grid' },
-            h('div', { className: 'dsr-metric' }, h('strong', null, formatBytes(metrics.metadataBytes)), h('span', null, '可检索元数据 JSON（名称、说明与适用时机）')),
-            h('div', { className: 'dsr-metric' }, h('strong', null, formatBytes(metrics.baselineBytes)), h('span', null, '原生目录渲染文本（含提示语）')),
-            h('div', { className: 'dsr-metric' }, h('strong', null, formatBytes(metrics.visibleBytes)), h('span', null, '当前检索目录渲染文本（含提示语）'))),
-          h('p', { className: 'dsr-help' }, '这些是元数据与目录文字的 UTF-8 字节数，不包含工具 Schema、其他系统提示或后续搜索结果。')),
+            h('div', { className: 'dsr-metric' }, h('strong', null, formatBytes(metrics.metadataBytes)), h('span', null, '技能元数据 JSON（名称、说明与适用时机）')),
+            h('div', { className: 'dsr-metric' }, h('strong', null, formatBytes(metrics.baselineBytes)), h('span', null, '原生目录条目估算')),
+            h('div', { className: 'dsr-metric' }, h('strong', null, formatBytes(metrics.visibleBytes)), h('span', null, '当前技能目录条目估算'))),
+          h('p', { className: 'dsr-help' }, '这些是元数据与目录文字的 UTF-8 字节数，不包含工具 Schema、其他系统提示或后续加载的技能正文。')),
         h('footer', { className: 'dsr-footer' },
           h('span', { className: 'dsr-muted' }, dirty ? '有未保存的修改' : `配置版本 ${snapshot.revision}`),
-          useButton(revisionConflict ? '用最新版本保存草稿' : saving ? '保存中…' : '保存设置', save, !dirty || saving || loading, 'primary'))
+          useButton(revisionConflict ? '用最新版本保存草稿' : saving ? '保存中…' : '保存设置', save, !dirty || !validLimits || saving || loading, 'primary'))
       ) : null);
   }
 

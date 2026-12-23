@@ -52,16 +52,16 @@ test('skill management API rejects a missing namespace and failed or malformed r
   await assert.rejects(malformed('snapshot'), SyntaxError);
 });
 
-test('skill page retains its runtime status and pinned-skill selection', () => {
+test('skill page shows summary limits and warnings without legacy pin controls', () => {
   assert.equal(typeof skillClient?.createSkillRouterPage, 'function', 'the skill management page should be available');
   const snapshot = {
     revision: 4,
-    settings: { enabled: true, pinnedSkills: ['review'] },
+    settings: { enabled: true, maxChars: 80, budget: 4096, pinnedSkills: ['review'] },
     sessions: [{ id: 'session-4', label: '当前会话' }],
     selectedSessionId: 'session-4',
     skills: [{ name: 'review', description: 'Review code', whenToUse: 'When code changes', invocation: { modelInvocable: true } }],
-    status: { active: true, reason: 'active' },
-    metrics: { metadataBytes: 4, baselineBytes: 12, visibleBytes: 8 },
+    status: { active: true, reason: 'absent', pendingRefresh: true },
+    metrics: { overBudget: true, metadataBytes: 4, baselineBytes: 12, visibleBytes: 8 },
   };
   const states = [snapshot, snapshot.settings, 'session-4', '', false, false, '', '', false];
   let cursor = 0;
@@ -75,6 +75,7 @@ test('skill page retains its runtime status and pinned-skill selection', () => {
       return [index < states.length ? states[index] : initial, () => {}];
     },
     useRef(current) { return { current }; },
+    useId() { return 'fixture'; },
     useEffect() {},
   };
   const Page = skillClient.createSkillRouterPage(fakeReact, {}, async () => ({}));
@@ -96,6 +97,13 @@ test('skill page retains its runtime status and pinned-skill selection', () => {
     return textContent(node.props?.children);
   };
 
-  assert.match(textContent(tree), /已启用检索目录/);
-  assert.equal(find(tree, node => node.props?.['aria-label'] === '常驻 review')?.props.checked, true);
+  assert.match(textContent(tree), /本地精简/);
+  assert.match(textContent(tree), /目录待刷新/);
+  snapshot.status = { active: false, reason: 'unknown', detail: 'source',
+    sourceIssue: { provider: 'local-addon', reason: 'directory' } };
+  cursor = 0;
+  assert.match(textContent(Page()), /local-addon · 仅提供资源目录/);
+  assert.match(textContent(tree), /已超出预算/);
+  assert.match(textContent(tree), /每条摘要上限/);
+  assert.equal(find(tree, node => node.props?.['aria-label'] === '常驻 review'), undefined);
 });

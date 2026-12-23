@@ -5,7 +5,9 @@ import { Context, Service } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm';
-import { SessionId, default as SessionStore } from '@deepseek-ai/dsh-session';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import SessionDataService from '@deepseek-ai/dsh-session-data-persisted';
+import SessionStore from '@deepseek-ai/dsh-session-store';
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
@@ -106,6 +108,7 @@ export class DeterministicAdapter extends LlmAdapter {
 export async function createRuntimeHarness({
   respond = () => ({ text: 'fixture complete' }),
   withNativeSkill = true,
+  localFileSystem = false,
   router = false,
   routerOrder = 'native-first',
   routerConfig = {},
@@ -160,7 +163,7 @@ export async function createRuntimeHarness({
     // owner principal while still using Cordis's real accessor semantics.
     await root.plugin(fixturePlugin('skill-router-fixture-profile', [], ctx => {
       new FixtureProfileContext(ctx, profileDir);
-      ctx.root.reflect.accessor('invocation', { get: () => invocation });
+      root.reflect.accessor('invocation', { get: () => invocation });
       ctx.provide('credentials', {
         async resolve() { return undefined; },
         async describe() { return { configured: false }; },
@@ -168,6 +171,7 @@ export async function createRuntimeHarness({
         async unset() { return undefined; },
       });
     }));
+    await root.plugin(SessionDataService);
     await root.plugin(SessionStore);
     await root.plugin(SessionProjectionRegistry);
     if (resolvedPersistenceRoot) {
@@ -185,18 +189,23 @@ export async function createRuntimeHarness({
     await root.plugin(AgentRegistry);
     await root.plugin(SkillRegistry);
     await root.plugin(TypertRegistry);
-    await root.plugin(fixturePlugin('skill-router-fixture-fs', [], ctx => {
-      ctx.provide('fs', {
-        async resolve(path, options = {}) {
-          const base = options.cwd ?? process.cwd();
-          return resolve(base, path);
-        },
-        async stat(path) {
-          return { type: isAbsolute(path) ? 'directory' : 'file' };
-        },
-        processPath(path) { return resolve(path); },
-      });
-    }));
+    if (localFileSystem) {
+      const { default: LocalFileSystem } = await import('@deepseek-ai/dsh-fs-local');
+      await root.plugin(LocalFileSystem, { cwd: runtimeRoot });
+    } else {
+      await root.plugin(fixturePlugin('skill-router-fixture-fs', [], ctx => {
+        ctx.provide('fs', {
+          async resolve(path, options = {}) {
+            const base = options.cwd ?? process.cwd();
+            return resolve(base, path);
+          },
+          async stat(path) {
+            return { type: isAbsolute(path) ? 'directory' : 'file' };
+          },
+          processPath(path) { return resolve(path); },
+        });
+      }));
+    }
     await root.plugin(WorkingDirectory, { defaultDirectory: process.cwd() });
     await root.plugin(AgentLoop);
     await root.plugin(fixturePlugin('skill-router-fixture-llm', ['llm'], ctx => {

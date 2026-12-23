@@ -7,10 +7,14 @@ const DEFAULT_ERROR = 'Unable to read skill router settings.';
 const SAVE_ERROR = 'Unable to save skill router settings.';
 
 export function defaultSkillSettings() {
-  return { enabled: false, pinnedSkills: [] };
+  return { enabled: true, maxChars: 80, budget: 4096, pinnedSkills: [] };
 }
 
-export function normalizeSkillSettings(value) {
+export function normalizeSkillSettings(value = {}) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('技能路由设置无效');
+  const { enabled, maxChars, budget } = { ...defaultSkillSettings(), ...value };
+  if (typeof enabled !== 'boolean') throw new TypeError('技能路由开关无效');
+  if (![maxChars, budget].every(n => Number.isSafeInteger(n) && n > 0)) throw new RangeError('摘要上限和总预算须为正安全整数');
   const pinnedSkills = [];
   const seen = new Set();
   for (const item of Array.isArray(value?.pinnedSkills) ? value.pinnedSkills : []) {
@@ -21,14 +25,14 @@ export function normalizeSkillSettings(value) {
     pinnedSkills.push(name);
   }
   return {
-    enabled: value?.enabled === true,
+    enabled, maxChars, budget,
     pinnedSkills
   };
 }
 
 function cloneSettings(value) {
   return {
-    enabled: value.enabled,
+    ...value,
     pinnedSkills: [...value.pinnedSkills]
   };
 }

@@ -27,30 +27,18 @@ const cwdSkills = [
     name: 'cwd-third-candidate',
     provider: 'cwd-projection-fixtures',
     source: 'project',
-    description: 'Another candidate used to create a cursor on the C project.',
+    description: 'Another C project skill.',
   }),
 ];
 
-function textOf(message) {
-  return (message?.content ?? [])
-    .filter(block => block.type === 'text')
-    .map(block => block.text)
-    .join('\n');
-}
-
-test('a resolved C→D working-directory change cannot reuse C metadata or cursors when D discovery fails', async (t) => {
+test('a resolved C→D working-directory change cannot reuse C metadata when D discovery fails', async (t) => {
   const cwdC = process.cwd();
   const cwdD = resolve(cwdC, 'fixture-cwd-d');
   const providerCalls = [];
   const registryFailures = [];
-  let cursorFromC;
   const harness = await createRuntimeHarness({
     router: true,
-    respond: (_request, call) => {
-      if (call === 1) return { toolCall: { name: 'skill_search', args: { query: '', limit: 1 } } };
-      if (call === 3) return { toolCall: { name: 'skill_search', args: { query: '', limit: 1, cursor: cursorFromC } } };
-      return { text: `cwd projection request ${call} finished` };
-    },
+    respond: () => ({ text: 'done' }),
     configureRouter: async (_service, root) => {
       await saveRouterSettings(root, { enabled: true, pinnedSkills: ['cwd-pinned'] });
     },
@@ -80,28 +68,24 @@ test('a resolved C→D working-directory change cannot reuse C metadata or curso
     }
     return nativeSnapshot(options);
   };
-  agent.followup(userMessage('Search the available C-project skills and preserve the continuation cursor.'));
+  agent.followup(userMessage('List C-project skills.'));
   await agent.whenIdle();
-  const cSearch = JSON.parse(textOf(harness.adapter.requests[1].messages.findLast(message => message.role === 'tool')));
-  cursorFromC = cSearch.nextCursor;
-  assert.equal(cSearch.status, 'ok');
-  assert.equal(typeof cursorFromC, 'string');
+  assert.ok(harness.adapter.requests[0].messages.some(m => m.source?.entries?.some(e => e.name === 'cwd-only-candidate')));
   assert.ok(providerCalls.some(call => call.cwd === cwdC && call.scope === agent), 'the first catalog should be scoped to C and this agent');
 
   const workingDirectory = harness.root.get('workingDirectory');
   assert.equal(await workingDirectory.set(agent, cwdD), cwdD, 'the real working-directory service should commit D before the next request');
   assert.equal(workingDirectory.get(agent.session), cwdD);
 
-  agent.followup(userMessage('Use the prior cursor after the working directory changes.'));
+  agent.followup(userMessage('List D-project skills.'));
   await agent.whenIdle();
 
   assert.ok(providerCalls.some(call => call.cwd === cwdD && call.scope === agent), 'native discovery must retry under D after ensure resolves');
-  assert.ok(registryFailures.length >= 2, 'the actual scoped registry snapshot should fail after native D discovery returns incomplete');
-  assert.equal(harness.adapter.requests.length, 3, 'the deterministic second turn should make one request before the stale cursor is rejected');
-  const dSearchEvent = agent.session.snapshotEvents().findLast(event => event.type === 'tool/result');
-  const dSearch = JSON.parse(textOf(dSearchEvent.data.message));
-  assert.equal(dSearch.status, 'stale_cursor', 'a cursor derived from C must be rejected after discovery moves to D');
-  assert.deepEqual(dSearch.results, [], 'the D provider failure must not leak C results through the old cursor');
+  assert.equal(harness.adapter.requests.length, 2);
+  const newCatalogs = agent.session.snapshotEvents().filter(e => e.type === 'user/message' && e.data.source?.kind === 'skill-catalog').slice(1);
+  assert.equal(newCatalogs.length, 1);
+  assert.equal(newCatalogs[0].data.source.incomplete, true);
+  assert.deepEqual(newCatalogs[0].data.source.entries, []);
 
   const rawSnapshot = await harness.root.get('skillRouter').invoke(
     'snapshot',
@@ -111,5 +95,12 @@ test('a resolved C→D working-directory change cannot reuse C metadata or curso
   assert.equal(snapshot.metrics.skillCount, 0, 'management metadata should describe only the failed D view');
   assert.equal(snapshot.metrics.metadataBytes, 2, 'empty current metadata serializes as [] rather than exposing C metadata');
   assert.equal(snapshot.status.active, false, 'selection must fail open while D discovery is incomplete');
-  assert.ok(['incomplete', 'unavailable'].includes(snapshot.status.reason));
+  assert.equal(snapshot.status.reason, 'unknown');
+
+  await workingDirectory.set(agent, cwdC);
+  agent.followup(userMessage('Return to C.'));
+  await agent.whenIdle();
+  const restored = harness.adapter.requests.at(-1).messages.findLast(m => m.source?.kind === 'skill-catalog');
+  assert.equal(restored.source.incomplete, undefined);
+  assert.deepEqual(restored.source.entries.map(e => e.name), ['cwd-only-candidate', 'cwd-pinned', 'cwd-third-candidate']);
 });

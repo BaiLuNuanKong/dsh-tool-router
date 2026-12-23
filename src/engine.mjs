@@ -1,3 +1,5 @@
+import { magpieHint, measureMcp } from './magpie.mjs';
+import { hostManaged } from './presentation-mode.mjs';
 import { isCoreTool, policyFor } from './config.mjs';
 
 export const SEARCH_TOOL = 'tool_router_search';
@@ -7,7 +9,7 @@ const DEFAULT_BUDGET = 128 * 1024;
 const DEFAULT_PAGE_SIZE = 12;
 const MAX_PAGE_SIZE = 40;
 const ROUTER_TOOLS = new Set([SEARCH_TOOL, LOAD_TOOL]);
-const ROUTER_CONTEXT = 'Use tool_router_search with a short natural-language query when a visible tool does not fit. Search only lists tools; it never loads a schema. Call tool_router_load with the exact result name, then use the loaded tool on the next model step. Disabled tools are unavailable. Routing is active only in native mode without a conflicting router.';
+const ROUTER_CONTEXT = 'Use tool_router_search to find local tools. Search never loads. Call tool_router_load with an exact result name, then use the original tool next step. Disabled tools are unavailable. Use MCP servers’ own discovery entries.';
 
 const byteLength = value => Buffer.byteLength(value, 'utf8');
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -134,14 +136,14 @@ function incomingTools(assembly) {
   return undefined;
 }
 
-function appendRouterContext(assembly) {
+function appendRouterContext(assembly, magpie) {
   if (!isObject(assembly)) return assembly;
   const contexts = Array.isArray(assembly.contexts) ? assembly.contexts : [];
   return {
     ...assembly,
     contexts: [
       ...contexts.filter(context => context?.name !== 'dsh-tool-router'),
-      { name: 'dsh-tool-router', text: ROUTER_CONTEXT, interpolate: false },
+      { name: 'dsh-tool-router', text: [ROUTER_CONTEXT, magpieHint(magpie)].filter(Boolean).join(' '), interpolate: false },
     ],
   };
 }
@@ -177,12 +179,14 @@ function agentId(agent, index) {
 }
 
 export class RouterEngine {
-  constructor({ getSettings, getCatalog, getPreset, getMode, getConflicts, rerank } = {}) {
+  constructor({ getSettings, getCatalog, getPreset, getMode, getConflicts, getRoute, getExempt, rerank } = {}) {
     this.getSettings = getSettings ?? (() => undefined);
     this.getCatalog = getCatalog ?? (() => []);
     this.getPreset = getPreset ?? (() => 'default');
     this.getMode = getMode ?? (() => 'native');
     this.getConflicts = getConflicts ?? (() => []);
+    this.getRoute = getRoute;
+    this.getExempt = getExempt;
     this.rerank = rerank;
     this.agents = new Map();
   }
@@ -215,7 +219,27 @@ export class RouterEngine {
   }
 
   #active(agent) {
-    return this.getMode(agent) === 'native' && !(this.getConflicts(agent)?.length);
+    return this.getSettings(agent)?.routingEnabled !== false &&
+      this.getMode(agent) === 'native' && !this.getConflicts(agent)?.length &&
+      (!this.getRoute || this.getRoute(agent)?.tools === 'local');
+  }
+
+  #shortcut(state, name) {
+    return this.getRoute?.(state.agent)?.magpie?.shortcuts?.get(name);
+  }
+
+  #mode(state, tool) {
+    const mode = effectiveMode(tool.name, state.policy);
+    if (mode !== 'deferred') return mode;
+    if (this.getExempt?.(state.agent)?.has(tool.name)) return 'eager';
+    return hostManaged(tool) && !this.#shortcut(state, tool.name) ? 'eager' : mode;
+  }
+
+  observeDeclaration(agent, schemas, registered) {
+    const state = this.#state(agent);
+    if (Array.isArray(registered)) state.registeredBytes = byteLength(JSON.stringify(registered));
+    state.mcpLast = measureMcp(schemas, this.getRoute?.(agent)?.magpie);
+    state.declaredBytes = Array.isArray(schemas) ? byteLength(JSON.stringify(schemas)) : null;
   }
 
   #currentCatalog(agent) {
@@ -224,6 +248,14 @@ export class RouterEngine {
   }
 
   beginStep(agent) {
+    return this.#refresh(agent, true);
+  }
+
+  refreshSettings(agent) {
+    return this.#refresh(agent, false);
+  }
+
+  #refresh(agent, advance) {
     const state = this.#state(agent);
     const settings = cloneSettings(this.getSettings(agent));
     const preset = this.getPreset(agent) ?? 'default';
@@ -239,9 +271,14 @@ export class RouterEngine {
     state.policy = policyFor(settings, preset) ?? { tools: {}, groups: [] };
     state.budgetBytes = Number.isSafeInteger(settings.budgetBytes) && settings.budgetBytes > 0 ? settings.budgetBytes : DEFAULT_BUDGET;
     state.needsBegin = false;
-    state.step += 1;
-    for (const item of state.loaded.values()) {
-      if (item.pinUntilStep < state.step) item.pinUntilStep = 0;
+    if (advance) {
+      state.registeredBytes = null;
+      state.declaredBytes = null;
+      state.mcpLast = null;
+      state.step += 1;
+      for (const item of state.loaded.values()) {
+        if (item.pinUntilStep < state.step) item.pinUntilStep = 0;
+      }
     }
     const catalog = this.#currentCatalog(agent);
     this.#syncLoaded(state, catalog);
@@ -262,7 +299,7 @@ export class RouterEngine {
   #syncLoaded(state, catalog) {
     for (const [name, item] of state.loaded) {
       const tool = catalog.get(name);
-      if (!tool || effectiveMode(name, state.policy) !== 'deferred') {
+      if (!tool || this.#mode(state, tool) !== 'deferred' || item.shortcut !== this.#shortcut(state, name)) {
         state.loaded.delete(name);
         continue;
       }
@@ -323,6 +360,11 @@ export class RouterEngine {
     const previousCatalogNames = state.lastCatalogNames;
     state.lastCatalogNames = new Set(catalog.keys());
     state.incoming = new Set(input.tools.map(toolName).filter(name => typeof name === 'string' && catalog.has(name)));
+    if (state.declaredBytes == null) state.registeredBytes = byteLength(JSON.stringify(input.tools.map(tool => {
+      if (!isObject(tool)) return tool;
+      const { name, description, parameters, deferLoading, inputSchema, input_schema, type, function: fn, strict } = tool;
+      return { name, description, parameters, deferLoading, inputSchema, input_schema, type, function: fn, strict };
+    })));
     state.baselineBytes = input.tools.reduce((total, tool) => total + schemaBytes(tool), 0);
     const missingRouters = [...ROUTER_TOOLS].filter(name => !state.incoming.has(name));
     state.routerReady = missingRouters.length === 0;
@@ -339,7 +381,7 @@ export class RouterEngine {
         if (!previousCatalogNames.has(name)) visible.push(original);
         continue;
       }
-      const mode = effectiveMode(name, state.policy);
+      const mode = this.#mode(state, current);
       if (mode === 'disabled') continue;
       if (mode === 'deferred' && !state.loaded.has(name)) continue;
       visible.push(original);
@@ -347,7 +389,7 @@ export class RouterEngine {
     state.visibleBytes = visible.reduce((total, tool) => total + schemaBytes(tool), 0);
     const output = input.replace(visible);
     const hasRouterTools = [SEARCH_TOOL, LOAD_TOOL].every(name => visible.some(tool => toolName(tool) === name));
-    return hasRouterTools ? appendRouterContext(output) : output;
+    return hasRouterTools ? appendRouterContext(output, this.getRoute?.(agent)?.magpie) : output;
   }
 
   #matches(state, catalog, filters) {
@@ -355,6 +397,7 @@ export class RouterEngine {
     const groupFilter = normalized(filters.group);
     return [...catalog.values()].filter(tool => {
       if (ROUTER_TOOLS.has(tool.name)) return false;
+      if (hostManaged(tool) && !this.#shortcut(state, tool.name)) return false;
       if (!state.incoming?.has(tool.name)) return false;
       if (effectiveMode(tool.name, state.policy) === 'disabled') return false;
       if (!sourceMatches(tool, filters.source)) return false;
@@ -393,7 +436,8 @@ export class RouterEngine {
     let ordered = fallback ? fallbackCatalog : scored.map(item => item.tool);
     let mode = 'main';
     let failure;
-    const rerankEnabled = state.settings?.rerank?.enabled === true;
+    // Hub fallback metadata stays local even if remote reranking is enabled.
+    const rerankEnabled = state.settings?.rerank?.enabled === true && !ordered.some(t => this.#shortcut(state, t.name));
     const orderKey = JSON.stringify([normalized(cleanQuery), normalized(group), normalized(source), pageSize]);
     if (!fallback && !exact && offset > 0) {
       const cached = state.searchOrders.get(orderKey);
@@ -454,7 +498,7 @@ export class RouterEngine {
     const tool = typeof name === 'string' ? catalog.get(name) : undefined;
     const result = (status, bytes = 0, evicted = [], oversize = false) => ({ status, name, bytes, evicted, oversize });
     if (!tool || !state.incoming?.has(name)) return result('not_found');
-    const mode = effectiveMode(name, state.policy);
+    const mode = this.#mode(state, tool);
     const bytes = schemaBytes(tool);
     if (mode === 'disabled') return result('disabled', bytes);
     if (mode === 'eager') return result('already_loaded', bytes);
@@ -468,7 +512,8 @@ export class RouterEngine {
     const plan = this.#evictionPlan(state, name, bytes);
     if (!plan) return result('budget_blocked', bytes, [], false);
     for (const evictedName of plan) state.loaded.delete(evictedName);
-    state.loaded.set(name, { bytes, lastUsed: ++state.tick, pinUntilStep: state.step + 1 });
+    state.loaded.set(name, { bytes, lastUsed: ++state.tick, pinUntilStep: state.step + 1,
+      shortcut: this.#shortcut(state, name) });
     return result('loaded', bytes, plan, bytes > state.budgetBytes);
   }
 
@@ -489,14 +534,15 @@ export class RouterEngine {
 
   guard(agent, name) {
     const state = this.#ensureStep(agent);
-    if (!this.#active(agent) || !state.routerReady || ROUTER_TOOLS.has(name)) return undefined;
+    if (ROUTER_TOOLS.has(name)) return undefined;
     const catalog = this.#currentCatalog(agent);
     this.#syncLoaded(state, catalog);
     this.#evictToBudget(state);
     const tool = catalog.get(name);
     if (!tool) return undefined;
-    const mode = effectiveMode(name, state.policy);
+    const mode = this.#mode(state, tool);
     if (mode === 'disabled') return 'Tool is disabled by the active tool-router preset.';
+    if (!this.#active(agent) || !state.routerReady) return undefined;
     if (state.incoming?.has(name) && mode === 'deferred' && !state.loaded.has(name)) return 'Tool schema is deferred. Search and load it with tool_router_search and tool_router_load first.';
     return undefined;
   }
@@ -507,10 +553,19 @@ export class RouterEngine {
     const conflicts = this.getConflicts(state.agent) ?? [];
     const loaded = [...state.loaded.keys()].sort(compareNames);
     const managedBytes = this.#managedBytes(state);
+    const magpie = this.getRoute?.(state.agent)?.magpie;
     return {
       id: agentId(state.agent, [...this.agents.values()].indexOf(state)),
       preset: state.preset,
       mode: this.getMode(state.agent),
+      toolReason: this.getRoute?.(state.agent)?.toolReason ?? null,
+      mcp: {
+        status: magpie?.status ?? 'inactive', server: magpie?.server, batch: Boolean(magpie?.batch),
+        misaka: Boolean(magpie?.misaka), shortcuts: [...(magpie?.shortcuts?.keys() ?? [])],
+        last: state.mcpLast ?? null,
+      },
+      registeredBytes: state.registeredBytes ?? null,
+      declaredBytes: state.declaredBytes ?? null,
       baselineBytes: state.baselineBytes,
       visibleBytes: state.visibleBytes,
       managedBytes,

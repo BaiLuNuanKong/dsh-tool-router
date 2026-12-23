@@ -1,85 +1,113 @@
-import { presentationModeTracker } from './presentation-mode.mjs';
+import { policyFor } from './config.mjs';
+import { magpieRoute } from './magpie.mjs';
+import { decideRoutes } from './routing-policy.mjs';
+import { officialTools, projectSchema, toolHubFor } from './presentation-mode.mjs';
 
-const adapters = new WeakMap();
-const DUPLICATE_EXECUTOR_MESSAGE = 'Only one tool executor may be registered in each scope';
-
-/**
- * Probe the public prompt assembly and install an Agent-owned Native executor
- * only when its effective presentation is Native. The executor keeps the
- * official batch implementation; callers may replace only its describe view.
- */
-export async function prepareNativeExecutor(ctx, agent) {
-  if (typeof ctx.tools?.modeFor === 'function') return undefined;
-
-  const assembly = await ctx.systemPrompt.assemble({ agent, scope: agent });
-  presentationModeTracker.observe(ctx.tools, agent, assembly);
-  if (presentationModeTracker.modeFor(ctx.tools, agent) !== 'native') return undefined;
-
-  const existing = adapters.get(agent);
-  if (existing) return existing;
-
-  const loader = ctx.get('loader');
-  const nativeModule = typeof loader?.import === 'function'
-    ? await loader.import('@deepseek-ai/dsh-tool-executor-native')
-    : await import('@deepseek-ai/dsh-tool-executor-native');
-  if (typeof nativeModule?.NativeToolExecutor !== 'function') throw new Error('宿主未导出 NativeToolExecutor');
-
-  const state = { describe: undefined, capture: undefined };
-  const NativeToolExecutor = nativeModule.NativeToolExecutor;
-  let duplicateExecutor = false;
-  const fiber = agent.ctx.inject(['tools', 'systemPrompt'], liveCtx => {
-    class RoutedNativeToolExecutor extends NativeToolExecutor {
-      describe(definitions) {
-        const native = super.describe(definitions);
-        state.capture = {
-          originalSchemas: native.schemas,
-          visibleSchemas: native.schemas,
-          contexts: [],
-        };
-        if (!state.describe) return native;
-
-        const routed = state.describe(native, definitions);
-        state.capture = {
-          originalSchemas: native.schemas,
-          visibleSchemas: routed?.schemas ?? native.schemas,
-          contexts: routed?.contexts ?? [],
-        };
-        return { ...native, schemas: state.capture.visibleSchemas };
-      }
-    }
-
-    const executor = new RoutedNativeToolExecutor(liveCtx);
+// rc.4 captures the tool step before prompt assembly. Only scope effects installed
+// before capture affect it. Never replace the root, dispatch or approval pipeline.
+export class NativeRoutes {
+  constructor(ctx, controller, entries) {
+    this.ctx = ctx;
+    this.controller = controller;
+    this.entries = entries;
+    this.states = new Map();
+    this.busy = false;
+    this.closed = false;
     try {
-      liveCtx.tools.setExecutor(executor);
-      state.executor = executor;
-    } catch (error) {
-      if (!(error instanceof Error) || error.message !== DUPLICATE_EXECUTOR_MESSAGE) throw error;
-      duplicateExecutor = true;
+      // Offer local discovery only to eligible viewers, never to a PTC root.
+      const list = scope => scope === undefined || this.states.get(scope)?.offer ? entries : [];
+      ctx.tools.include({
+        get: (name, scope) => list(scope).find(entry => entry.name === name),
+        getAll: list,
+      });
+    } catch {
+      controller.runtimeConflicts.push('router-registration');
     }
-  });
-  await fiber;
-  if (duplicateExecutor) {
-    await fiber.dispose();
-    presentationModeTracker.setMode(agent, 'unknown');
-    return undefined;
   }
 
-  adapters.set(agent, state);
-  return state;
-}
+  releaseToolRoute(agent) {
+    const state = this.states.get(agent);
+    this.states.delete(agent);
+    if (!state) return;
+    try { state.release?.(); } finally { this.controller.engine.disposeAgent(agent); }
+  }
 
-export function setNativeDescribe(agent, describe) {
-  const state = adapters.get(agent);
-  if (!state) return false;
-  state.describe = typeof describe === 'function' ? describe : undefined;
-  state.capture = undefined;
-  return true;
-}
+  refreshAll() {
+    if (this.closed || this.busy) return;
+    for (const agent of this.states.keys()) this.refreshToolRoute(agent);
+  }
 
-export function nativeDescribeCapture(agent) {
-  return adapters.get(agent)?.capture;
-}
+  refreshToolRoute(agent) {
+    if (this.closed || this.busy || !agent?.ctx) return;
+    const { ctx, controller } = this;
+    const state = this.states.get(agent) ?? {};
+    this.states.set(agent, state);
+    this.busy = true;
+    try {
+      state.release?.();
+      state.release = undefined;
+      state.offer = false;
+      const preset = controller.presetOf(agent);
+      if (state.preset !== undefined && state.preset !== preset) controller.engine.markNextStep(agent);
+      state.preset = preset;
+      const defs = ctx.tools.getAll(agent);
+      const native = !defs.some(tool => tool.name === 'run_code');
+      state.mode = native ? 'native' : 'ptc';
+      state.catalog = defs.map(projectSchema);
+      const conflict = controller.conflicts(agent).length > 0;
+      const observation = {};
+      const settings = controller.store.get();
+      const routes = decideRoutes({
+        native, toolConflict: conflict, toolHub: toolHubFor(ctx, defs, observation),
+        toolsEnabled: settings.routingEnabled !== false,
+      });
+      state.route = { tools: routes.tools, toolReason: controller.store.error ? 'config-error' : routes.toolReason };
+      if (state.route.toolReason === 'coexist' && observation.magpieEndpoint) {
+        state.route.toolReason = 'magpie-unverified';
+      }
+      if (state.route.tools === 'local') {
+        state.offer = true;
+        const allowed = ctx.tools.getAll(agent);
+        if (this.entries.every(entry => allowed.includes(entry)) && typeof agent.ctx.tools.restrict === 'function') {
+          state.catalog = allowed.map(projectSchema);
+          state.route.magpie = magpieRoute(ctx, allowed, observation, policyFor(settings, preset));
+        } else {
+          state.offer = false;
+          state.route = { tools: 'native', toolReason: 'unknown' };
+        }
+      }
+      state.exempt = officialTools(state.catalog);
+      for (const name of state.route.magpie?.shortcuts?.keys() ?? []) state.exempt.delete(name);
+      const projected = controller.engine.assemble(agent, { tools: state.catalog, contexts: [] });
+      state.instruction = projected.contexts[0];
+      if (!state.offer) return state.route;
+      const visible = new Set(projected.tools.map(tool => tool.name));
+      const deny = state.catalog.filter(tool => !visible.has(tool.name)).map(tool => tool.name);
+      if (deny.length) {
+        state.release = agent.ctx.tools.restrict({ deny });
+        // Agent-owned entries are intentionally outside the inherited mask.
+        // Treat these as native, including the host loader's newly added tools.
+        for (const tool of ctx.tools.getAll(agent)) {
+          if (!visible.has(tool.name)) state.exempt.add(tool.name);
+        }
+      }
+      return state.route;
+    } catch {
+      state.offer = false;
+      state.catalog = [];
+      state.exempt = new Set();
+      state.instruction = undefined;
+      state.route = { tools: 'native', toolReason: 'unknown' };
+      state.release?.();
+      state.release = undefined;
+      return state.route;
+    } finally {
+      this.busy = false;
+    }
+  }
 
-export function clearNativeDescribe(agent) {
-  return setNativeDescribe(agent, undefined);
+  close() {
+    this.closed = true;
+    for (const agent of this.states.keys()) this.releaseToolRoute(agent);
+  }
 }

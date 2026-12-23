@@ -1,59 +1,89 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { runMcpRuntimeScenario } from './skill-runtime-mcp-scenario.mjs';
+
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { defineTool } from '@deepseek-ai/dsh-tools';
 import {
-  createRuntimeHarness,
-  fixturePlugin,
-  installFixtureProvider,
-  makeFixtureSkill,
-  saveRouterSettings,
-  userMessage,
+  createRuntimeHarness, fixturePlugin, installFixtureProvider, makeFixtureSkill, userMessage,
 } from './skill-runtime-harness.mjs';
-import { runMcpRuntimeScenario, seedToolRouterSettings } from './skill-runtime-mcp-scenario.mjs';
 
-test('merged runtime routes, loads, and executes a real read-only MCP stdio tool with bounded captured declarations', async () => {
-  const capture = await runMcpRuntimeScenario();
-
-  assert.equal(capture.requestCount, 4, 'search, load, native MCP execution, and final response should be distinct DSH requests');
-  assert.equal(capture.externalModelUsed, false);
-  assert.equal(capture.credentialsUsed, false);
-  assert.equal(capture.mcpToolLoadedBeforeExecution, true);
-  assert.equal(capture.originalTaskCaptured, true);
-  assert.ok(capture.toolDeclarationCapture.reductionPercent >= 70);
-  assert.ok(capture.toolDeclarationCapture.firstRequestBytes <= 50_000);
-  assert.deepEqual(capture.skillCatalogEntries, ['mcp-guide']);
-  assert.match(capture.mcpExecutionResult, /MCP_READ_ONLY_FIXTURE:fixture-key=fixture-value/u);
-});
-
-test('merged skill selector fails open when the tool router defers native skill_search', async (t) => {
-  const harness = await createRuntimeHarness({
-    router: true,
-    respond: () => ({ text: 'native catalog fallback observed' }),
-    beforeMount: async ({ profileDir }) => seedToolRouterSettings(profileDir, 'deferred'),
-    configureRouter: async (_service, root) => {
-      await saveRouterSettings(root, { enabled: true, pinnedSkills: ['fallback-guide'] });
-    },
+for (const toolLoading of ['eager', 'on-demand']) {
+  test(`rc.4 stdio MCP ${toolLoading} loads once, executes, and respects native skill revocation`, async () => {
+    const capture = await runMcpRuntimeScenario({ toolLoading });
+    assert.equal(capture.requestCount, toolLoading === 'eager' ? 5 : 6);
+    assert.equal(capture.revokedSkillBlocked, true);
+    assert.equal(capture.duplicateCatalogs, 0);
+    assert.equal(capture.externalModelUsed, false);
+    assert.equal(capture.credentialsUsed, false);
+    assert.equal(capture.mcpToolLoadedBeforeExecution, true);
+    assert.equal(capture.originalTaskCaptured, true);
+    assert.deepEqual(capture.skillCatalogEntries, ['mcp-guide']);
+    if (toolLoading === 'eager') {
+      assert.equal(capture.toolDeclarationCapture.unchangedMcpTools, 33);
+      assert.equal(capture.toolDeclarationCapture.firstRequestTools.length, 36);
+    }
   });
-  t.after(() => harness.close());
-  await harness.root.plugin(fixturePlugin('skill-router-interop-fallback-fixtures', ['skills'], ctx => {
-    installFixtureProvider(ctx, {
-      name: 'interop-fallback-fixtures',
-      skills: [makeFixtureSkill({
-        name: 'fallback-guide',
-        provider: 'interop-fallback-fixtures',
-        description: 'Native catalog fallback entry.',
-      })],
+}
+
+// Simulate loader provenance and a local aggregate skill. No Magpie process or network.
+for (const skillHub of [false, true]) for (const toolHub of [false, true]) {
+  test(`rc.4 independent routing with simulated skillHub=${skillHub} toolHub=${toolHub}`, async t => {
+    const home = process.platform === 'win32' ? 'USERPROFILE' : 'HOME';
+    const saved = process.env[home];
+    t.after(() => {
+      if (saved === undefined) delete process.env[home];
+      else process.env[home] = saved;
     });
-  }));
-
-  const agent = await harness.createAgent();
-  agent.followup(userMessage('Check that the deferred skill search leaves the native catalog authoritative.'));
-  await agent.whenIdle();
-
-  const request = harness.adapter.requests[0];
-  const catalog = request.messages.findLast(message => message.source?.kind === 'skill-catalog');
-  assert.ok(catalog, 'the native plugin should publish its catalog');
-  assert.notEqual(catalog.source.skillRouter, true, 'the skill selector must fail open without visible skill_search');
-  assert.ok(request.tools.some(tool => tool.name === 'skill'), 'native skill loading remains available');
-  assert.equal(request.tools.some(tool => tool.name === 'skill_search'), false, 'tool routing should preserve the deferred policy');
-  assert.ok(request.tools.some(tool => tool.name === 'tool_router_search'), 'the tool router keeps its own eager entry point');
-});
+    const harness = await createRuntimeHarness({
+      router: true,
+      beforeMount: async ({ root, runtimeRoot }) => {
+        process.env[home] = runtimeRoot;
+        const skill = makeFixtureSkill({
+          provider: 'matrix', name: 'renamed-guide', description: 'A detailed guide. '.repeat(15),
+        });
+        if (skillHub) {
+          const dir = join(runtimeRoot, '.config', 'magpie', 'skill-router', 'abcdef123456');
+          await mkdir(dir, { recursive: true });
+          skill.path = join(dir, 'SKILL.md');
+          await writeFile(skill.path, 'fixture');
+        }
+        await root.plugin(fixturePlugin('matrix-provider', ['skills', 'tools'], ctx => {
+          installFixtureProvider(ctx, { name: 'matrix', skills: [skill] });
+          if (!toolHub) return;
+          const definitions = ['find_tools', 'call_tool'].map(raw => defineTool({
+            name: 'mcp__renamed__' + raw, description: raw, parameters: {},
+            output: { schema: { type: 'string' }, render: () => [] },
+            execute() { throw new Error('simulated hub must not execute'); },
+          }));
+          for (const definition of definitions) ctx.tools.register(definition);
+          // Simulate an owning status handle; rc.4 normally shares status only.
+          ctx.provide('mcpManager', {
+            config: { servers: { get: () => ({ renamed: {
+              transport: 'streamable-http', url: 'http://localhost/mcp/magpie/hub/dsh',
+            } }) } },
+            list: () => [{ name: 'renamed', status: {
+              current: () => ({ state: 'connected' }), registers: definition => definitions.includes(definition),
+            } }],
+          });
+        }));
+      },
+    });
+    t.after(() => harness.close());
+    const agent = await harness.createAgent();
+    agent.followup(userMessage('Inspect independent routing.'));
+    await agent.whenIdle();
+    const [request] = harness.adapter.requests;
+    const catalog = request.messages.find(message => message.source?.kind === 'skill-catalog');
+    assert.ok(catalog);
+    assert.equal(Boolean(catalog.source.skillRouterScope), !skillHub);
+    const names = request.tools.map(tool => tool.name);
+    const session = harness.root.get('toolRouter').controller.engine.snapshots()[0];
+    assert.equal(session.toolReason, toolHub ? 'magpie' : 'absent');
+    assert.equal(names.includes('tool_router_search'), true);
+    assert.equal(names.includes('tool_router_load'), true);
+    assert.equal(names.includes('mcp__renamed__find_tools'), toolHub);
+    assert.equal(names.includes('mcp__renamed__call_tool'), toolHub);
+  });
+}

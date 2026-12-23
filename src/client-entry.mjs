@@ -15,6 +15,9 @@ export async function apply(ctx) {
     child.slots.inject('plugins.bundle.config', () => child.slots.register({
       name: 'plugins.bundle.config', key: 'dsh-tool-router', id: 'dsh-tool-router',
     }, Page));
+    child.slots.inject('settings.section', () => child.slots.register({
+      name: 'settings.section', id: 'dsh-tool-router', order: 16, label: '工具与技能路由',
+    }, Page));
   });
   try {
     await ui;

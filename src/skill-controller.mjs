@@ -1,31 +1,5 @@
 import { SkillConfigStore, normalizeSkillSettings } from './skill-config.mjs';
 import { SkillRouterEngine } from './skill-engine.mjs';
-import { presentationModeTracker } from './presentation-mode.mjs';
-
-const SEARCH_OUTPUT = {
-  type: 'object',
-  additionalProperties: false,
-  properties: {
-    results: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          name: { type: 'string' },
-          description: { type: 'string' }
-        },
-        required: ['name', 'description']
-      },
-    },
-    nextCursor: { oneOf: [{ type: 'string' }, { type: 'null' }] },
-    status: {
-      type: 'string',
-      enum: ['ok', 'incomplete', 'unavailable', 'stale_cursor', 'invalid_cursor']
-    }
-  },
-  required: ['results', 'nextCursor', 'status']
-};
 
 const KNOWN_CATALOG_CONTROLLERS = new Set([
   'dsh-skill-loader',
@@ -87,8 +61,8 @@ function activeCatalogConflict(ctx) {
 function emptyInspection(reason = 'no-session') {
   return {
     skills: [],
-    status: { active: false, reason },
-    metrics: { skillCount: 0, metadataBytes: 0, baselineBytes: 0, visibleBytes: 0 }
+    status: { active: false, reason, pendingRefresh: false },
+    metrics: { skillCount: 0, metadataBytes: 0, baselineBytes: 0, visibleBytes: 0, overBudget: false }
   };
 }
 
@@ -132,42 +106,19 @@ function validatePayload(method, payload) {
   throw error;
 }
 
-function searchTool(controller) {
-  return {
-    name: 'skill_search',
-    description: 'Search model-invocable skill metadata by local lexical keyword matching, not translation or semantic search. At each new task or clear task shift, search with short capability keywords. If no result fits, reformulate, expand abbreviations, try translated keywords, then browse with an empty query and paginate. Returns candidates only; load a result with native skill. If the user names a skill, load it directly without searching. If matching skill content is already present inline, follow it without loading it again.',
-    parameters: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', description: 'What task, topic, or skill capability to find.' },
-        limit: { type: 'integer', minimum: 1, maximum: 10, description: 'Number of results to return (1–10; default 5).' },
-        cursor: { type: 'string', description: 'Continuation cursor returned by the previous page.' }
-      },
-      required: ['query'],
-      additionalProperties: false
-    },
-    output: {
-      schema: SEARCH_OUTPUT,
-      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
-    },
-    execute: (args, exec) => exec.agent
-      ? controller.engine.search(exec.agent, args, { signal: exec.signal })
-      : { results: [], nextCursor: null, status: 'unavailable' }
-  };
-}
-
 export class SkillRouterController {
   constructor(ctx, profileDir, { store } = {}) {
     this.ctx = ctx;
     this.store = store ?? new SkillConfigStore(profileDir);
     this.runtimeConflicts = [];
-    this.searchTool = searchTool(this);
     this.engine = new SkillRouterEngine({
       getSettings: () => this.store.settings,
       getSnapshot: async (agent, signal) => {
-        let cwd;
+        let cwd, host;
         try {
-          cwd = await resolveCwd(ctx, agent, signal);
+          const target = ctx.get('workingDirectory')?.host?.(agent.session);
+          host = target?.id;
+          cwd = target ? target.cwd : await resolveCwd(ctx, agent, signal);
         } catch (error) {
           if (isAbortError(error, signal)) throw error;
           return { cwd: undefined, unavailable: true };
@@ -175,20 +126,22 @@ export class SkillRouterController {
         const registry = agent?.ctx?.get?.('skills');
         if (!registry || typeof registry.snapshot !== 'function') return { skills: [], complete: false, cwd };
         try {
-          const snapshot = await registry.snapshot({ cwd, scope: agent, signal });
-          return { ...snapshot, cwd };
+          // A PTC root exposes only run_code. A restricted Native root can
+          // still receive rc.4 catalog drafts without a callable skill tool.
+          if (!ctx.tools.get('skill', agent) && !ctx.tools.get('run_code', agent)) {
+            return { cwd, unavailable: true };
+          }
+          const snapshot = await registry.snapshot({ cwd, host, scope: agent, signal });
+          return { ...snapshot, cwd, host };
         } catch (error) {
           if (isAbortError(error, signal)) throw error;
           return { cwd, unavailable: true };
         }
       },
-      getMode: (agent) => presentationModeTracker.modeFor(ctx.tools, agent),
-      getConflicts: (agent) => {
+      getConfigError: () => Boolean(this.store.error),
+      getConflicts: () => {
         const conflicts = [...this.runtimeConflicts];
         if (activeCatalogConflict(ctx)) conflicts.push('catalog-controller');
-        let current;
-        try { current = ctx.tools.get('skill_search', agent); } catch { current = undefined; }
-        if (current !== undefined && current !== this.searchTool) conflicts.push('skill_search-registration');
         return conflicts;
       }
     });
@@ -211,14 +164,13 @@ export class SkillRouterController {
     }
 
     const inspected = await this.engine.inspect(agent, { signal });
-    const status = this.store.error ? { active: false, reason: 'config-error' } : inspected.status;
     return {
       revision: persisted.revision,
       settings: persisted.settings,
       sessions,
       selectedSessionId: agent.id,
       skills: inspected.skills.map(publicSkill),
-      status,
+      status: inspected.status,
       metrics: inspected.metrics
     };
   }

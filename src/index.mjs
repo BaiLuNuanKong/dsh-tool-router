@@ -2,150 +2,95 @@ import { RouterController } from './controller.mjs';
 import { SkillRouterController } from './skill-controller.mjs';
 import { SEARCH_TOOL, LOAD_TOOL } from './engine.mjs';
 import { mountManagementApi } from './remote.mjs';
-import { presentationModeTracker } from './presentation-mode.mjs';
-import { clearNativeDescribe, nativeDescribeCapture, prepareNativeExecutor, setNativeDescribe } from './native-executor.mjs';
+import { NativeRoutes } from './native-executor.mjs';
+import { projectSchema } from './presentation-mode.mjs';
 
 export const name = 'dsh-tool-router';
 export const inject = ['tools', 'systemPrompt', 'credentials', 'profileContext', 'typert', 'skills'];
 const output = { schema: {}, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] };
-const defineTool = definition => definition;
 
-export async function apply(ctx) {
+function discovery(controller) {
+  const invoke = (method, args, { agent, signal }) => {
+    if (!agent) return { status: 'inactive' };
+    signal?.throwIfAborted();
+    const { engine, routes } = controller;
+    routes.refreshToolRoute(agent);
+    if (method === 'search') return engine.search(agent, args, { signal });
+    const result = engine.load(agent, args);
+    if (result.status === 'loaded') routes.refreshToolRoute(agent);
+    return result;
+  };
+  return [{
+    name: SEARCH_TOOL,
+    description: 'Find loadable local tools by keyword, name or alias. Empty queries browse the catalog.',
+    parameters: { type: 'object', additionalProperties: false, properties: {
+      query: { type: 'string' }, group: { type: 'string' }, source: { type: 'string' },
+      cursor: { type: 'string' }, limit: { type: 'integer' },
+    } },
+    output, execute: (args, exec) => invoke('search', args, exec),
+  }, {
+    name: LOAD_TOOL,
+    description: 'Load a local catalog tool by exact name. Call the original tool next step.',
+    parameters: { type: 'object', additionalProperties: false, required: ['name'], properties: { name: { type: 'string' } } },
+    output, execute: (args, exec) => invoke('load', args, exec),
+  }];
+}
+
+export function apply(ctx) {
   const profile = ctx.get('profileContext');
   if (!profile?.dir) throw new Error('dsh-tool-router 需要受管理的 profileContext.dir');
   const controller = new RouterController(ctx, profile.dir);
   const skillController = new SkillRouterController(ctx, profile.dir);
   const { engine } = controller;
-  const nativeAgents = new Set();
-  const nativeAttachments = new WeakMap();
-  const collision = [SEARCH_TOOL, LOAD_TOOL].filter(tool => ctx.tools.get(tool));
-  if (collision.length) controller.runtimeConflicts.push(`路由入口重名：${collision.join(', ')}`);
-  if (!collision.length) {
-    ctx.tools.register(defineTool({
-      name: SEARCH_TOOL,
-      description: 'Search the compact catalog of currently permitted deferred tools. Returns names and summaries, never activates tools. Then choose a tool and call tool_router_load. Chinese and English queries are supported; empty/no-match queries browse the catalog.',
-      parameters: {
-        type: 'object',
-        properties: {
-          query: { type: 'string' },
-          group: { type: 'string' },
-          source: { type: 'string' },
-          cursor: { type: 'string' },
-          limit: { type: 'integer' },
-        },
-        additionalProperties: false,
-      },
-      output,
-      execute: (args, exec) => exec.agent ? engine.search(exec.agent, args, { signal: exec.signal }) : { status: 'inactive', reason: '需要 Agent 会话' },
-    }));
-    ctx.tools.register(defineTool({
-      name: LOAD_TOOL,
-      description: 'Load one tool by its exact name for the NEXT model step. The result reports status and bytes, not the full schema. After this result, make a later ordinary call using the original tool name and parameters. This never executes the target tool.',
-      parameters: {
-        type: 'object',
-        properties: { name: { type: 'string' } },
-        required: ['name'],
-        additionalProperties: false,
-      },
-      output,
-      execute: (args, exec) => exec.agent ? engine.load(exec.agent, args) : { status: 'inactive', reason: '需要 Agent 会话' },
-    }));
-  }
-  let removeSkillSearch;
-  let existingSkillSearch;
-  try { existingSkillSearch = ctx.tools.get('skill_search'); }
-  catch { skillController.runtimeConflicts.push('skill_search-registration'); }
-  if (existingSkillSearch === undefined && skillController.runtimeConflicts.length === 0) {
-    try { removeSkillSearch = ctx.tools.register(skillController.searchTool); }
-    catch { skillController.runtimeConflicts.push('skill_search-registration'); }
-  }
-  const attachNativeRouter = agent => {
-    if (typeof ctx.tools?.modeFor === 'function') return undefined;
-    let pending = nativeAttachments.get(agent);
-    if (pending) return pending;
-    pending = (async () => {
-      const adapter = await prepareNativeExecutor(ctx, agent);
-      if (!adapter) return;
-      setNativeDescribe(agent, native => {
-        const presentation = engine.assemble(agent, { tools: native.schemas, contexts: [] });
-        return { schemas: presentation.tools, contexts: presentation.contexts ?? [] };
-      });
-      nativeAgents.add(agent);
-    })().finally(() => nativeAttachments.delete(agent));
-    nativeAttachments.set(agent, pending);
-    return pending;
+  const routes = new NativeRoutes(ctx, controller, discovery(controller));
+  controller.routes = routes;
+  const observedSteps = new WeakSet();
+  const owners = new WeakMap();
+
+  const attach = agent => {
+    if (agent.session) owners.set(agent.session, agent);
+    routes.refreshToolRoute(agent);
   };
-  ctx.on('agent/disposed', ({ agent }) => {
-    clearNativeDescribe(agent);
-    nativeAgents.delete(agent);
+  ctx.on('agent/created', ({ agent }) => attach(agent));
+  ctx.on('session/event', (session, event) => {
+    if (event.type === 'step/end' && owners.has(session)) routes.refreshToolRoute(owners.get(session));
   });
+  ctx.on('agent/disposed', ({ agent }) => {
+    owners.delete(agent.session);
+    routes.releaseToolRoute(agent);
+    skillController.disposeAgent(agent);
+  });
+  ctx.on('agent/status', ({ agent, status }) => {
+    if (status === 'running') routes.refreshToolRoute(agent);
+  });
+  ctx.on('tools/change', () => routes.refreshAll());
+  ctx.on('mcp-manager/status', () => routes.refreshAll());
   ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
     const settled = await next();
-    const agent = context?.scope;
-    if (!agent?.ctx) return settled;
-    presentationModeTracker.observe(ctx.tools, agent, settled);
-    const capture = nativeDescribeCapture(agent);
-    const signal = context?.signal;
-    let cwd;
-    try {
-      const workingDirectory = ctx.get('workingDirectory');
-      const ensure = workingDirectory?.ensure;
-      cwd = typeof ensure === 'function'
-        ? await ensure.call(workingDirectory, agent, signal)
-        : agent?.session?.header?.cwd;
-    } catch (error) {
-      if (signal?.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
-      cwd = undefined;
+    const agent = context.scope;
+    const state = routes.states.get(agent);
+    if (!state) return settled;
+    const step = context.toolStep;
+    const declared = step?.agent === agent ? step.declarations : undefined;
+    if (step && step.agent === agent && !observedSteps.has(step)) {
+      observedSteps.add(step);
+      engine.beginStep(agent);
     }
-    skillController.engine.observeAssembly(agent, {
-      ...settled,
-      ...(capture ? { tools: capture.visibleSchemas } : {}),
-      cwd,
-    });
-    if (!capture) return settled;
-    controller.observe(agent, { tools: capture.originalSchemas });
-    const contexts = Array.isArray(settled.contexts) ? settled.contexts : [];
-    const routerContext = capture.contexts.find(item => item?.name === 'dsh-tool-router');
-    return {
-      ...settled,
-      contexts: routerContext
-        ? [...contexts.filter(item => item?.name !== 'dsh-tool-router'), routerContext]
-        : contexts,
-    };
+    engine.observeDeclaration(agent, declared?.map(projectSchema), state.catalog);
+    if (!state.instruction || !declared || !routes.entries.every(entry => declared.includes(entry))) return settled;
+    return { ...settled, contexts: [...(settled.contexts ?? []), state.instruction] };
   }, { prepend: true });
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next();
     return skillController.engine.filterPreStep(payload, decision);
   }, { prepend: true });
-  ctx.on('agent/disposed', ({ agent }) => skillController.disposeAgent(agent));
-  ctx.on('agent/pre-step', async (payload, next) => {
-    try {
-      return await next();
-    } finally {
-      engine.markNextStep(payload.agent);
-    }
-  });
-  ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
-    const settled = await next();
-    const agent = context.scope;
-    if (!agent?.ctx) return settled;
-    controller.observe(agent, settled);
-    return engine.assemble(agent, settled);
-  });
-  ctx.tools.guard(exec => exec.agent ? engine.guard(exec.agent, exec.name) : undefined);
+  ctx.tools.guard(exec => exec.agent ? controller.guard(exec.agent, exec.name) : undefined);
   ctx.on('tools/execute', async (exec, next) => {
     if (!exec.agent) return next();
     engine.executionStart(exec.agent, exec.name);
     try { return await next(); } finally { engine.executionEnd(exec.agent, exec.name); }
   });
-  ctx.on('agent/disposed', ({ agent }) => engine.disposeAgent(agent));
-  ctx.on('agent/created', ({ agent }) => attachNativeRouter(agent));
-  const liveAgents = ctx.get('agents')?.list?.() ?? [];
-  for (const agent of liveAgents) await attachNativeRouter(agent);
+  for (const agent of ctx.get('agents')?.list?.() ?? []) attach(agent);
   mountManagementApi(ctx, controller, skillController);
-  return () => {
-    for (const agent of nativeAgents) clearNativeDescribe(agent);
-    nativeAgents.clear();
-    return removeSkillSearch?.();
-  };
+  return () => routes.close();
 }

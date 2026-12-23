@@ -1,3 +1,5 @@
+import { renderMcpPanel } from './client-mcp.mjs';
+
 export const TOOL_ROUTER_BUNDLE_ID = 'dsh-tool-router';
 export const TOOL_ROUTER_CONFIG_SLOT = 'plugins.bundle.config';
 
@@ -7,6 +9,10 @@ let configuredRuntime;
 
 const css = `
 .dtr-page{display:flex;flex-direction:column;gap:18px;max-width:1440px;color:var(--dsw-alias-label-primary,inherit);font:inherit;line-height:1.45}
+.dtr-editor{display:flex;flex-direction:column;gap:18px;padding:0;margin:0;border:0;min-width:0}
+.dtr-mcp-costs{display:grid;gap:4px;font-size:13px;font-variant-numeric:tabular-nums}
+.dtr-mcp-costs>div{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:16px;border-top:1px solid var(--dsw-alias-line-primary,rgba(128,128,128,.2));padding:8px 0}
+.dtr-mcp-costs strong{overflow-wrap:anywhere}.dtr-mcp-costs span:last-child{text-align:right;min-width:7em}
 .dtr-page *{box-sizing:border-box}.dtr-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap}
 .dtr-title{margin:0;font-size:20px;font-weight:600;line-height:1.3}.dtr-intro,.dtr-help,.dtr-muted{color:var(--dsw-alias-label-secondary,rgba(128,128,128,.9));font-size:13px}
 .dtr-intro{margin:5px 0 0;max-width:860px}.dtr-panel{min-width:0;padding:16px;border:1px solid var(--dsw-alias-line-primary,rgba(128,128,128,.24));border-radius:8px;background:var(--dsw-alias-bg-primary,transparent)}
@@ -36,7 +42,7 @@ const cleanError = (error, secret = '') => {
   if (secret) message = message.split(secret).join('[已隐藏]');
   return message || '操作失败';
 };
-const formatBytes = value => Number.isFinite(Number(value)) ? `${new Intl.NumberFormat('zh-CN').format(Number(value))} B` : '—';
+const formatBytes = value => Number.isFinite(value) ? `${new Intl.NumberFormat('zh-CN').format(Number(value))} B` : '不可用';
 const isSnapshot = value => value && typeof value === 'object' && Number.isSafeInteger(value.revision) && value.settings && typeof value.settings === 'object';
 const unwrap = value => {
   if (value?.ok === false) throw new Error(value.error?.message ?? value.error ?? value.message ?? '操作失败');
@@ -82,6 +88,12 @@ function toolSettingFor(draft, presetId, tool) {
     ...(tool.group ? { group: tool.group } : {}),
     aliases: asArray(tool.aliases),
   };
+}
+
+function displayMode(tool, setting) {
+  if (tool.magpieEligible && setting.mode === 'deferred') return 'hub';
+  if (tool.hostManaged && setting.mode !== 'disabled') return 'host';
+  return setting.mode ?? 'deferred';
 }
 
 function withToolUpdate(current, presetId, tool, update) {
@@ -135,7 +147,10 @@ export function createToolRouterPage(React, components = {}, api = DEFAULT_API) 
     return h('select', { id, className: `dtr-select ${className}`.trim(), ...props }, children);
   }
 
-  function ToolRouterPage() {
+  function ToolRouterPage({ panel = 'tools' } = {}) {
+    const mcpPanel = panel === 'mcp';
+    const instanceId = React.useId();
+    const controlId = name => `${instanceId}-${name}`;
     const [snapshot, setSnapshot] = React.useState(null);
     const [draft, setDraft] = React.useState(null);
     const [presetId, setPresetId] = React.useState('');
@@ -167,7 +182,7 @@ export function createToolRouterPage(React, components = {}, api = DEFAULT_API) 
       const searchText = `${tool.name ?? ''} ${tool.description ?? ''} ${tool.source ?? ''} ${setting.group ?? ''} ${setting.aliases.join(' ')}`.toLocaleLowerCase();
       if (query.trim() && !searchText.includes(query.trim().toLocaleLowerCase())) return false;
       if (sourceFilter && tool.source !== sourceFilter) return false;
-      if (statusFilter && setting.mode !== statusFilter) return false;
+      if (statusFilter && displayMode(tool, setting) !== statusFilter) return false;
       return true;
     });
     const visibleSelected = visibleTools.filter(tool => selectedTools.has(tool.name)).length;
@@ -209,10 +224,14 @@ export function createToolRouterPage(React, components = {}, api = DEFAULT_API) 
       selectAllRef.current.indeterminate = visibleSelected > 0 && !allVisibleSelected;
     }, [visibleSelected, allVisibleSelected]);
 
-    const call = async (method, args) => unwrap(await api(method, args));
+    const call = async (method, args) => unwrap(await api(method, { presetId, ...args }));
     const acceptSnapshot = (next, { resetDraft = false } = {}) => {
       const value = next?.snapshot ?? next;
       if (!isSnapshot(value)) return false;
+      if (!resetDraft && dirty && value.revision !== snapshot.revision) {
+        setConflict(true);
+        throw new Error('配置已被其他页面修改，当前草稿仍保留。');
+      }
       setSnapshot(value);
       if (resetDraft) setDraft(clone(value.settings));
       return true;
@@ -223,6 +242,17 @@ export function createToolRouterPage(React, components = {}, api = DEFAULT_API) 
       setFieldErrors(current => ({ ...current, [key]: undefined }));
       setError('');
       setNotice('');
+    };
+
+    const updateMagpie = mode => {
+      setDraft(current => {
+        const policy = { ...(current.presets[presetId] ?? { tools: {}, groups: [] }) };
+        if (mode === 'auto') delete policy.magpieMode;
+        else policy.magpieMode = mode;
+        return { ...current, presets: { ...current.presets, [presetId]: policy } };
+      });
+      setNotice('');
+      setError('');
     };
 
     const updateRerank = (key, value) => {
@@ -345,7 +375,11 @@ export function createToolRouterPage(React, components = {}, api = DEFAULT_API) 
       if (!selectedTools.size) return;
       setDraft(current => {
         let next = current;
-        for (const tool of tools) if (selectedTools.has(tool.name) && !tool.name.startsWith('tool_router_')) next = withToolUpdate(next, presetId, tool, { mode });
+        for (const tool of tools) {
+          if (!selectedTools.has(tool.name) || tool.name.startsWith('tool_router_')) continue;
+          if (tool.hostManaged && mode !== 'disabled') continue;
+          next = withToolUpdate(next, presetId, tool, { mode });
+        }
         return next;
       });
       setSelectedTools(new Set());
@@ -462,16 +496,20 @@ export function createToolRouterPage(React, components = {}, api = DEFAULT_API) 
             return next;
           }),
         })),
-        h('td', null, h('div', { className: 'dtr-tool-name' }, tool.name)),
+        h('td', null, h('div', { className: 'dtr-tool-name' }, tool.name),
+          tool.magpieEligible ? h('div', { className: 'dtr-help' }, 'Magpie · 可按需恢复') : null),
         h('td', null, h('div', { className: 'dtr-tool-desc' }, tool.description || '—')),
         h('td', null, h('div', { className: 'dtr-tool-source' }, tool.source || '—')),
         h('td', { title: `${formatBytes(tool.bytes)} schema JSON` }, formatBytes(tool.bytes)),
         h('td', { className: 'dtr-tool-mode' }, h(Select, {
-          'aria-label': `工具 ${tool.name} 的模式`, value: pinned ? 'eager' : setting.mode ?? 'deferred', disabled: pinned,
-          onChange: event => changeTool(tool, { mode: event.target.value }),
+          'aria-label': `工具 ${tool.name} 的模式`, value: pinned ? 'eager' : displayMode(tool, setting), disabled: pinned,
+          onChange: event => changeTool(tool, { mode: event.target.value === 'host' ? 'eager' : event.target.value === 'hub' ? 'deferred' : event.target.value }),
         }, [
-          h('option', { key: 'eager', value: 'eager' }, 'Eager · 常驻'),
-          h('option', { key: 'deferred', value: 'deferred' }, 'Deferred · 按需'),
+          ...(tool.magpieEligible ? [h('option', { key: 'hub', value: 'hub' }, 'Magpie 按需')] : []),
+          ...(tool.hostManaged ? [h('option', { key: 'host', value: 'host' }, '宿主管理')] : [
+            h('option', { key: 'eager', value: 'eager' }, 'Eager · 常驻'),
+            h('option', { key: 'deferred', value: 'deferred' }, 'Deferred · 按需'),
+          ]),
           h('option', { key: 'disabled', value: 'disabled' }, 'Disabled · 禁用'),
         ]), pinned ? h('div', { className: 'dtr-help' }, '路由入口固定启用') : null),
         h('td', { className: 'dtr-tool-group' }, h(Select, {
@@ -489,11 +527,11 @@ export function createToolRouterPage(React, components = {}, api = DEFAULT_API) 
       const memberCount = Object.values(selectedPreset.tools ?? {}).filter(setting => setting?.group === group.id).length;
       return h('section', { className: 'dtr-group-card', key: group.id, 'aria-label': `分组 ${group.name}` },
         h('div', { className: 'dtr-grid' },
-          h(Field, { id: `dtr-group-name-${group.id}`, label: '分组名称', error: fieldErrors.groups }, h(Input, {
-            id: `dtr-group-name-${group.id}`, value: group.name, onChange: event => changeGroup(group.id, { name: event.target.value }),
+          h(Field, { id: controlId(`dtr-group-name-${group.id}`), label: '分组名称', error: fieldErrors.groups }, h(Input, {
+            id: controlId(`dtr-group-name-${group.id}`), value: group.name, onChange: event => changeGroup(group.id, { name: event.target.value }),
           })),
-          h(Field, { id: `dtr-group-description-${group.id}`, label: '分组说明', error: null }, h('textarea', {
-            id: `dtr-group-description-${group.id}`, className: 'dtr-textarea', value: group.description ?? '',
+          h(Field, { id: controlId(`dtr-group-description-${group.id}`), label: '分组说明', error: null }, h('textarea', {
+            id: controlId(`dtr-group-description-${group.id}`), className: 'dtr-textarea', value: group.description ?? '',
             onChange: event => changeGroup(group.id, { description: event.target.value }),
           }))),
         h('div', { className: 'dtr-row', style: { justifyContent: 'space-between', marginTop: '8px' } },
@@ -518,15 +556,16 @@ export function createToolRouterPage(React, components = {}, api = DEFAULT_API) 
         h('div', { className: 'dtr-session-title' }, `${session.id ?? `会话 ${index + 1}`} · ${session.preset ?? '未知预设'} · ${session.mode ?? 'native'}`),
         h('div', { className: 'dtr-kv' },
           ...[
-            ['基线', formatBytes(session.baselineBytes)], ['当前可见', formatBytes(session.visibleBytes)],
+            ['工具路由', session.mcp?.server ? (session.mcp.status === 'guide' ? 'Magpie · 仅提示' : 'Magpie · 自动精简') : ({ disabled: '已关闭', conflict: '路由冲突', ptc: '正在使用 PTC', magpie: '非 MCP 按需 · 正在使用 Magpie', 'magpie-unverified': '非 MCP 按需 · 检测到 Magpie 配置，MCP 由宿主管理', coexist: '非 MCP 按需 · MCP 由宿主管理', absent: '非 MCP 按需 · MCP 由宿主管理', 'config-error': '无法读取配置', 'no-session': '暂无会话' })[session.toolReason] ?? '来源未确认，已保留宿主工具声明'],
+            ['注册估算（UTF-8 字节）', formatBytes(session.registeredBytes)], ['实际声明（UTF-8 字节）', formatBytes(session.declaredBytes)],
             ['路由管理', formatBytes(session.managedBytes)], ['预算', formatBytes(session.budgetBytes)],
-            ['已加载', `${asArray(session.loaded).length} 项`], ['超预算工具', asArray(session.oversize).length ? asArray(session.oversize).join(', ') : '无'],
+            ['已加载', `${asArray(session.loaded).length} 项`], ['超出预算', session.oversize ? '是' : '否'],
           ].map(([label, value]) => h('div', { className: 'dtr-metric', key: label }, h('strong', null, value), h('span', null, label))),
         ),
         asArray(session.conflicts).length ? h('p', { className: 'dtr-message dtr-warning', role: 'status' }, `冲突保护已停用：${asArray(session.conflicts).join('；')}`) : null));
     };
 
-    const renderedTable = h('div', { className: 'dtr-table-wrap' }, h('table', { className: 'dtr-table' },
+    const renderedTable = mcpPanel ? null : h('div', { className: 'dtr-table-wrap' }, h('table', { className: 'dtr-table' },
       h('thead', null, h('tr', null,
         h('th', { className: 'dtr-col-check' }, h('input', { ref: selectAllRef, className: 'dtr-check', type: 'checkbox', checked: allVisibleSelected, 'aria-label': '全选当前筛选结果', onChange: event => {
           setSelectedTools(current => {
@@ -540,8 +579,9 @@ export function createToolRouterPage(React, components = {}, api = DEFAULT_API) 
 
     return h('main', { className: 'dtr-page' },
       h('header', { className: 'dtr-header' },
-        h('div', null, h('h1', { className: 'dtr-title' }, '工具路由'), h('p', { className: 'dtr-intro' }, '管理当前预设的工具发现方式、Schema 字节预算与可选 rerank。只有显式保存才会写入配置。')),
-        h(Field, { id: 'dtr-preset', label: '配置预设' }, h(Select, { id: 'dtr-preset', value: presetId, disabled: loading || saving || Boolean(busy), onChange: changePreset }, presets.map(preset => h('option', { key: preset.id, value: preset.id }, preset.name || preset.id))))),
+        h('div', null, h('h1', { className: 'dtr-title' }, mcpPanel ? 'MCP 路由' : '工具路由'),
+          h('p', { className: 'dtr-intro' }, mcpPanel ? '为当前预设选择工具展示方式。与工具页共用一份草稿。' : '管理当前预设的工具发现方式、Schema 字节预算与可选 rerank。只有显式保存才会写入配置。')),
+        h(Field, { id: controlId('dtr-preset'), label: '配置预设' }, h(Select, { id: controlId('dtr-preset'), value: presetId, disabled: loading || saving || Boolean(busy), onChange: changePreset }, presets.map(preset => h('option', { key: preset.id, value: preset.id }, preset.name || preset.id))))),
       dirty ? h('div', { className: 'dtr-message dtr-warning', role: 'status' }, '有未保存的修改。保存前离开此页或刷新会提示；切换预设也会先询问。') : null,
       renderError,
       renderNotice,
@@ -551,39 +591,50 @@ export function createToolRouterPage(React, components = {}, api = DEFAULT_API) 
       loading ? h('div', { className: 'dtr-panel', role: 'status' }, '正在读取工具目录和设置…') : null,
       !loading && !snapshot ? h('div', { className: 'dtr-panel' }, h('p', { className: 'dtr-help' }, '无法读取工具路由配置。检查连接后重试。'), h(Button, { disabled: busy === 'snapshot', onClick: () => reloadSnapshot({ discard: true, targetPreset: '' }) }, '重试')) : null,
       !loading && snapshot && draft ? h(React.Fragment, null,
-        h('section', { className: 'dtr-panel dtr-stack', 'aria-labelledby': 'dtr-budget-title' },
-          h('h2', { id: 'dtr-budget-title' }, 'Schema 字节预算'),
-          h('div', { className: 'dtr-grid' }, h(Field, { id: 'dtr-budget', label: '预算（字节）', help: '1 KiB–16 MiB；用于保留近期延迟工具的 Schema。', error: fieldErrors.budgetBytes }, h(Input, { id: 'dtr-budget', type: 'number', min: 1024, max: 16777216, step: 1, value: draft.budgetBytes, 'aria-invalid': Boolean(fieldErrors.budgetBytes), onChange: updateBudget }))),
+        h('fieldset', { className: 'dtr-editor', disabled: saving || Boolean(busy) },
+        mcpPanel ? renderMcpPanel(h, {
+          Button, Select, controlId, formatBytes, presetId, mode: selectedPreset.magpieMode ?? 'auto',
+          sessions: asArray(snapshot.sessions), enabled: draft.routingEnabled !== false, busy: saving || Boolean(busy),
+          onChange: updateMagpie, onRefresh: () => reloadSnapshot({ discard: !dirty }),
+        }) : h(React.Fragment, null,
+        h('section', { className: 'dtr-panel dtr-stack', 'aria-labelledby': controlId('dtr-budget-title') },
+          h('h2', { id: controlId('dtr-budget-title') }, 'Schema 字节预算'),
+          h('div', { className: 'dtr-grid' }, h(Field, { id: controlId('dtr-budget'), label: '预算（字节）', help: '1 KiB–16 MiB；用于保留近期延迟工具的 Schema。', error: fieldErrors.budgetBytes }, h(Input, { id: controlId('dtr-budget'), type: 'number', min: 1024, max: 16777216, step: 1, value: draft.budgetBytes, 'aria-invalid': Boolean(fieldErrors.budgetBytes), onChange: updateBudget }))),
+          h('label', { className: 'dtr-row' }, h('input', {
+            type: 'checkbox', role: 'switch', checked: draft.routingEnabled ?? true, disabled: saving,
+            onChange: event => setSetting('routingEnabled', event.target.checked),
+          }), '启用非 MCP 工具按需加载与 Magpie 路由'),
+          h('p', { className: 'dtr-help' }, '仅通过本地加载恢复的 Context7 入口计入预算。其他 MCP 和官方按需工具由宿主管理。批量常驻和按需会跳过 MCP。禁用规则始终生效。'),
           renderSessions()),
-        h('section', { className: 'dtr-panel dtr-stack', 'aria-labelledby': 'dtr-tools-title' },
-          h('div', { className: 'dtr-row', style: { justifyContent: 'space-between' } }, h('h2', { id: 'dtr-tools-title' }, `工具目录（${tools.length}）`), h('span', { className: 'dtr-help' }, '仅展示当前预设的活动目录；不会读取其他预设的工具清单。')),
+        h('section', { className: 'dtr-panel dtr-stack', 'aria-labelledby': controlId('dtr-tools-title') },
+          h('div', { className: 'dtr-row', style: { justifyContent: 'space-between' } }, h('h2', { id: controlId('dtr-tools-title') }, `工具目录（${tools.length}）`), h('span', { className: 'dtr-help' }, '仅展示当前预设的活动目录；不会读取其他预设的工具清单。')),
           h('div', { className: 'dtr-grid' },
-            h(Field, { id: 'dtr-search', label: '搜索工具' }, h(Input, { id: 'dtr-search', type: 'search', value: query, placeholder: '名称、说明、别名或分组', onChange: event => setQuery(event.target.value) })),
-            h(Field, { id: 'dtr-source', label: '来源筛选' }, h(Select, { id: 'dtr-source', value: sourceFilter, onChange: event => setSourceFilter(event.target.value) }, [h('option', { key: 'all', value: '' }, '全部来源'), ...sources.map(source => h('option', { key: source, value: source }, source))])),
-            h(Field, { id: 'dtr-status', label: '模式筛选' }, h(Select, { id: 'dtr-status', value: statusFilter, onChange: event => setStatusFilter(event.target.value) }, [h('option', { key: 'all', value: '' }, '全部模式'), h('option', { key: 'eager', value: 'eager' }, 'Eager · 常驻'), h('option', { key: 'deferred', value: 'deferred' }, 'Deferred · 按需'), h('option', { key: 'disabled', value: 'disabled' }, 'Disabled · 禁用')]))),
+            h(Field, { id: controlId('dtr-search'), label: '搜索工具' }, h(Input, { id: controlId('dtr-search'), type: 'search', value: query, placeholder: '名称、说明、别名或分组', onChange: event => setQuery(event.target.value) })),
+            h(Field, { id: controlId('dtr-source'), label: '来源筛选' }, h(Select, { id: controlId('dtr-source'), value: sourceFilter, onChange: event => setSourceFilter(event.target.value) }, [h('option', { key: 'all', value: '' }, '全部来源'), ...sources.map(source => h('option', { key: source, value: source }, source))])),
+            h(Field, { id: controlId('dtr-status'), label: '模式筛选' }, h(Select, { id: controlId('dtr-status'), value: statusFilter, onChange: event => setStatusFilter(event.target.value) }, [h('option', { key: 'all', value: '' }, '全部模式'), h('option', { key: 'hub', value: 'hub' }, 'Magpie 按需'), h('option', { key: 'host', value: 'host' }, '宿主管理'), h('option', { key: 'eager', value: 'eager' }, 'Eager · 常驻'), h('option', { key: 'deferred', value: 'deferred' }, 'Deferred · 按需'), h('option', { key: 'disabled', value: 'disabled' }, 'Disabled · 禁用')]))),
           h('div', { className: 'dtr-row' }, h('span', { className: 'dtr-help' }, `${visibleTools.length} 项符合筛选`), h('div', { className: 'dtr-actions', role: 'group', 'aria-label': '批量设置工具模式' },
             h('span', { className: 'dtr-help' }, `${selectedTools.size} 项已选`),
             h(Button, { disabled: !selectedTools.size, onClick: () => bulkMode('eager') }, '批量设为 Eager'),
             h(Button, { disabled: !selectedTools.size, onClick: () => bulkMode('deferred') }, '批量设为 Deferred'),
             h(Button, { disabled: !selectedTools.size, onClick: () => bulkMode('disabled') }, '批量设为 Disabled'))),
           tools.length ? visibleTools.length ? renderedTable : h('p', { className: 'dtr-help' }, '当前筛选没有匹配项。') : h('p', { className: 'dtr-help' }, '当前没有可显示的活动工具目录。工具清单会随使用该预设的会话出现；此页不会启动额外模型调用。')),
-        h('section', { className: 'dtr-panel dtr-stack', 'aria-labelledby': 'dtr-groups-title' },
-          h('div', { className: 'dtr-row', style: { justifyContent: 'space-between' } }, h('h2', { id: 'dtr-groups-title' }, '手动分组与成员'), h('span', { className: 'dtr-help' }, '分组用于工具发现；每个工具最多属于一个分组。')),
+        h('section', { className: 'dtr-panel dtr-stack', 'aria-labelledby': controlId('dtr-groups-title') },
+          h('div', { className: 'dtr-row', style: { justifyContent: 'space-between' } }, h('h2', { id: controlId('dtr-groups-title') }, '手动分组与成员'), h('span', { className: 'dtr-help' }, '分组用于工具发现；每个工具最多属于一个分组。')),
           renderGroups(),
           h('div', { className: 'dtr-grid' },
-            h(Field, { id: 'dtr-new-group-name', label: '新分组名称', error: fieldErrors.newGroupName }, h(Input, { id: 'dtr-new-group-name', value: newGroupName, 'aria-invalid': Boolean(fieldErrors.newGroupName), onChange: event => setNewGroupName(event.target.value) })),
-            h(Field, { id: 'dtr-new-group-description', label: '新分组说明' }, h(Input, { id: 'dtr-new-group-description', value: newGroupDescription, onChange: event => setNewGroupDescription(event.target.value) }))),
+            h(Field, { id: controlId('dtr-new-group-name'), label: '新分组名称', error: fieldErrors.newGroupName }, h(Input, { id: controlId('dtr-new-group-name'), value: newGroupName, 'aria-invalid': Boolean(fieldErrors.newGroupName), onChange: event => setNewGroupName(event.target.value) })),
+            h(Field, { id: controlId('dtr-new-group-description'), label: '新分组说明' }, h(Input, { id: controlId('dtr-new-group-description'), value: newGroupDescription, onChange: event => setNewGroupDescription(event.target.value) }))),
           h('div', { className: 'dtr-actions' }, h(Button, { disabled: !presetId, onClick: addGroup }, '添加分组')),
           fieldErrors.groups ? h('div', { role: 'alert', className: 'dtr-help' }, fieldErrors.groups) : null),
-        h('section', { className: 'dtr-panel dtr-stack', 'aria-labelledby': 'dtr-rerank-title' },
-          h('div', { className: 'dtr-row', style: { justifyContent: 'space-between' } }, h('h2', { id: 'dtr-rerank-title' }, '可选 Rerank'), h('span', { className: 'dtr-help' }, snapshot.rerank?.configured ? '服务端已保存 API Key' : '尚未配置 API Key')),
+        h('section', { className: 'dtr-panel dtr-stack', 'aria-labelledby': controlId('dtr-rerank-title') },
+          h('div', { className: 'dtr-row', style: { justifyContent: 'space-between' } }, h('h2', { id: controlId('dtr-rerank-title') }, '可选 Rerank'), h('span', { className: 'dtr-help' }, snapshot.rerank?.configured ? '服务端已保存 API Key' : '尚未配置 API Key')),
           h('label', { className: 'dtr-row' }, h('input', { className: 'dtr-check', type: 'checkbox', checked: Boolean(draft.rerank?.enabled), onChange: event => updateRerank('enabled', event.target.checked), 'aria-label': '启用 rerank' }), h('span', null, '启用 rerank（失败时回退到主模型）')),
           h('div', { className: 'dtr-grid' },
-            h(Field, { id: 'dtr-endpoint', label: 'Endpoint', error: fieldErrors.endpoint }, h(Input, { id: 'dtr-endpoint', type: 'url', value: draft.rerank?.endpoint ?? '', 'aria-invalid': Boolean(fieldErrors.endpoint), onChange: event => updateRerank('endpoint', event.target.value) })),
-            h(Field, { id: 'dtr-model', label: 'Rerank 模型', error: fieldErrors.model }, h(Input, { id: 'dtr-model', value: draft.rerank?.model ?? '', 'aria-invalid': Boolean(fieldErrors.model), onChange: event => updateRerank('model', event.target.value) })),
-            h(Field, { id: 'dtr-timeout', label: '超时（毫秒）', error: fieldErrors.timeoutMs }, h(Input, { id: 'dtr-timeout', type: 'number', min: 100, max: 30000, step: 100, value: draft.rerank?.timeoutMs ?? 3000, 'aria-invalid': Boolean(fieldErrors.timeoutMs), onChange: event => updateRerank('timeoutMs', event.target.value === '' ? '' : Number(event.target.value)) }))),
-          h(Field, { id: 'dtr-api-key', label: 'API Key', help: snapshot.rerank?.configured ? '已保存的密钥不会回传或显示。留空保留当前密钥；输入新值后明确选择替换。' : '密钥单独保存在服务端凭据存储中，不会写入配置文件。' }, h(Input, {
-            id: 'dtr-api-key', type: 'password', autoComplete: 'new-password', value: keyInput,
+            h(Field, { id: controlId('dtr-endpoint'), label: 'Endpoint', error: fieldErrors.endpoint }, h(Input, { id: controlId('dtr-endpoint'), type: 'url', value: draft.rerank?.endpoint ?? '', 'aria-invalid': Boolean(fieldErrors.endpoint), onChange: event => updateRerank('endpoint', event.target.value) })),
+            h(Field, { id: controlId('dtr-model'), label: 'Rerank 模型', error: fieldErrors.model }, h(Input, { id: controlId('dtr-model'), value: draft.rerank?.model ?? '', 'aria-invalid': Boolean(fieldErrors.model), onChange: event => updateRerank('model', event.target.value) })),
+            h(Field, { id: controlId('dtr-timeout'), label: '超时（毫秒）', error: fieldErrors.timeoutMs }, h(Input, { id: controlId('dtr-timeout'), type: 'number', min: 100, max: 30000, step: 100, value: draft.rerank?.timeoutMs ?? 3000, 'aria-invalid': Boolean(fieldErrors.timeoutMs), onChange: event => updateRerank('timeoutMs', event.target.value === '' ? '' : Number(event.target.value)) }))),
+          h(Field, { id: controlId('dtr-api-key'), label: 'API Key', help: snapshot.rerank?.configured ? '已保存的密钥不会回传或显示。留空保留当前密钥；输入新值后明确选择替换。' : '密钥单独保存在服务端凭据存储中，不会写入配置文件。' }, h(Input, {
+            id: controlId('dtr-api-key'), type: 'password', autoComplete: 'new-password', value: keyInput,
             placeholder: snapshot.rerank?.configured ? '已配置；输入新密钥以替换' : '输入 API Key',
             onChange: event => setKeyInput(event.target.value),
           })),
@@ -597,9 +648,9 @@ export function createToolRouterPage(React, components = {}, api = DEFAULT_API) 
           snapshot.rerank?.mode === 'main' ? h('div', { className: 'dtr-message dtr-warning', role: 'status' }, '最近一次搜索使用了主模型兜底。') : null,
           snapshot.rerank?.lastCheckedAt ? h('p', { className: 'dtr-help' }, `最近检查：${formatCheckedAt(snapshot.rerank.lastCheckedAt)}`) : null,
           h('p', { className: 'dtr-help' }, '测试只提交合成的公开文档，不会添加额外 Agent 或把密钥放入设置快照。')),
-        h('section', { className: 'dtr-panel dtr-stack', 'aria-labelledby': 'dtr-compat-title' },
-          h('h2', { id: 'dtr-compat-title' }, '运行兼容性'),
-          h('p', { className: 'dtr-help' }, `兼容范围 ${snapshot.compat?.supportedRange ?? snapshot.compat?.runtime ?? '未知'}。工具路由仅在 Native 模式启用；PTC 模式下会放行原始工具目录，路由入口保持可用。`)),
+        h('section', { className: 'dtr-panel dtr-stack', 'aria-labelledby': controlId('dtr-compat-title') },
+          h('h2', { id: controlId('dtr-compat-title') }, '运行兼容性'),
+          h('p', { className: 'dtr-help' }, `兼容范围 ${snapshot.compat?.supportedRange ?? snapshot.compat?.runtime ?? '未知'}。工具路由仅在 Native 模式启用。PTC 沿用宿主工具目录。`)))),
         h('div', { className: 'dtr-footer' },
           h('span', { className: 'dtr-help' }, dirty ? '草稿尚未保存' : snapshot.revision != null ? `配置版本 ${snapshot.revision}` : ''),
           h(Button, { variant: 'primary', disabled: !dirty || saving || loading || Boolean(busy), onClick: save }, saving ? '保存中…' : '保存设置')),

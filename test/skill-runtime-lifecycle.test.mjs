@@ -23,7 +23,7 @@ const lifecycleSkills = [
     name: 'lifecycle-hidden',
     provider: 'lifecycle-fixtures',
     source: 'project',
-    description: 'Find project localization instructions and preserve terminology.',
+    description: 'Find project localization instructions and preserve terminology. Unneeded sentence.',
     content: 'NATIVE LIFECYCLE BODY SENTINEL',
   }),
   makeFixtureSkill({
@@ -34,13 +34,6 @@ const lifecycleSkills = [
     content: 'THIRD LIFECYCLE BODY',
   }),
 ];
-
-function textOf(message) {
-  return (message?.content ?? [])
-    .filter(block => block.type === 'text')
-    .map(block => block.text)
-    .join('\n');
-}
 
 async function mountLifecycleProvider(harness) {
   await harness.root.plugin(fixturePlugin('skill-router-lifecycle-fixtures', ['skills'], ctx => {
@@ -73,7 +66,7 @@ test('a separate Cordis context resumes a durable session and reconstructs the l
   const persistedSessionId = firstAgent.id;
   const beforeRestart = firstAgent.session.snapshotEvents();
   const originalCatalogs = beforeRestart.filter(event => (
-    event.type === 'user/message' && event.data.source?.kind === 'skill-catalog' && event.data.source.skillRouter === true
+    event.type === 'user/message' && event.data.source?.kind === 'skill-catalog'
   ));
   assert.equal(originalCatalogs.length, 1, 'the first context should persist one compact authoritative catalog');
   await original.root.get('sessionPersistence').flush();
@@ -103,25 +96,19 @@ test('a separate Cordis context resumes a durable session and reconstructs the l
   const firstResumedRequest = resumed.adapter.requests[0];
   assert.ok(firstResumedRequest, 'the resumed agent should reach the deterministic adapter');
   const visibleCatalog = firstResumedRequest.messages.findLast(message => message.source?.kind === 'skill-catalog');
-  assert.equal(visibleCatalog?.source?.skillRouter, true, 'the compact catalog remains authoritative after loading from JSONL');
-  assert.deepEqual(visibleCatalog.source.entries.map(entry => entry.name), ['lifecycle-pinned']);
-  assert.equal(JSON.stringify(firstResumedRequest).includes('lifecycle-hidden'), false, 'unadvertised skill names stay out of the resumed cold request');
+  assert.deepEqual(visibleCatalog.source.entries.map(entry => entry.name), ['lifecycle-hidden', 'lifecycle-pinned', 'lifecycle-third']);
+  assert.doesNotMatch(JSON.stringify(visibleCatalog), /Unneeded sentence/);
   const afterResumeCatalogs = resumedAgent.session.snapshotEvents().filter(event => (
-    event.type === 'user/message' && event.data.source?.kind === 'skill-catalog' && event.data.source.skillRouter === true
+    event.type === 'user/message' && event.data.source?.kind === 'skill-catalog'
   ));
   assert.equal(afterResumeCatalogs.length, 1, 'replay must not append a duplicate compact catalog');
 });
 
-test('real Session surface replacement and fork replay rebuild the catalog and do not inherit another agent cursor', async (t) => {
+test('real Session surface replacement and fork replay rebuild the catalog', async (t) => {
   let mode = 'parent';
-  let parentCursor;
   const harness = await createRuntimeHarness({
     router: true,
-    respond: (_request, call) => {
-      if (mode === 'parent' && call === 1) return { toolCall: { name: 'skill_search', args: { query: '', limit: 1 } } };
-      if (mode === 'fork' && call === 3) return { toolCall: { name: 'skill_search', args: { query: '', limit: 1, cursor: parentCursor } } };
-      return { text: `deterministic ${mode} response` };
-    },
+    respond: () => ({ text: `deterministic ${mode} response` }),
     configureRouter: async (_service, root) => enableRouter(root),
   });
   t.after(() => harness.close());
@@ -130,14 +117,9 @@ test('real Session surface replacement and fork replay rebuild the catalog and d
   const parent = await harness.createAgent({ cwd: process.cwd() });
   parent.followup(userMessage('Start a searchable parent session.'));
   await parent.whenIdle();
-  const parentSearch = JSON.parse(textOf(harness.adapter.requests[1].messages.find(message => message.role === 'tool')));
-  parentCursor = parentSearch.nextCursor;
-  assert.equal(parentSearch.status, 'ok');
-  assert.equal(typeof parentCursor, 'string', 'multiple native entries should create a page cursor');
-
   const eventsBeforeCompaction = parent.session.snapshotEvents();
   const routedCatalog = eventsBeforeCompaction.find(event => (
-    event.type === 'user/message' && event.data.source?.kind === 'skill-catalog' && event.data.source.skillRouter === true
+    event.type === 'user/message' && event.data.source?.kind === 'skill-catalog'
   ));
   assert.ok(routedCatalog, 'parent history should contain a persisted routed catalog');
 
@@ -164,16 +146,12 @@ test('real Session surface replacement and fork replay rebuild the catalog and d
   child.followup(userMessage('Continue from the forked compacted session.'));
   await child.whenIdle();
 
-  const forkRequest = harness.adapter.requests[2];
+  const forkRequest = harness.adapter.requests[1];
   const rebuiltCatalog = forkRequest.messages.findLast(message => message.source?.kind === 'skill-catalog');
-  assert.equal(rebuiltCatalog?.source?.skillRouter, true, 'a replacement-hidden catalog should be rebuilt on the forked request surface');
-  assert.deepEqual(rebuiltCatalog.source.entries.map(entry => entry.name), ['lifecycle-pinned']);
+  assert.doesNotMatch(JSON.stringify(rebuiltCatalog), /Unneeded sentence/);
+  assert.deepEqual(rebuiltCatalog.source.entries.map(entry => entry.name), ['lifecycle-hidden', 'lifecycle-pinned', 'lifecycle-third']);
   const childVisibleCatalogs = child.session.surface.nodes
     .map(seq => child.session.snapshotEvents().find(event => event.seq === seq))
     .filter(event => event?.type === 'user/message' && event.data.source?.kind === 'skill-catalog');
   assert.equal(childVisibleCatalogs.length, 1, 'fork model-visible history should contain only its rebuilt catalog');
-
-  const forkSearch = JSON.parse(textOf(harness.adapter.requests[3].messages.findLast(message => message.role === 'tool')));
-  assert.equal(forkSearch.status, 'invalid_cursor', 'a cursor created by the parent agent must not be usable in its fork');
-  assert.deepEqual(forkSearch.results, [], 'foreign cursor lookup must not expose a parent page');
 });

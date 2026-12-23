@@ -5,12 +5,18 @@ import {
   fixturePlugin,
   installFixtureProvider,
   makeFixtureSkill,
+  saveRouterSettings,
+  userMessage,
 } from './skill-runtime-harness.mjs';
 
 test('native skill registry resolves agent-scope overlays over global candidates and passes delegated lookup context', async (t) => {
   const globalCalls = [];
   const overlayCalls = [];
-  const harness = await createRuntimeHarness();
+  const harness = await createRuntimeHarness({
+    router: true,
+    respond: () => ({ text: 'done' }),
+    configureRouter: async (_, root) => saveRouterSettings(root, { enabled: true, pinnedSkills: [] }),
+  });
   t.after(() => harness.close());
 
   await harness.root.plugin(fixturePlugin('skill-router-global-registry-fixtures', ['skills'], ctx => {
@@ -49,7 +55,7 @@ test('native skill registry resolves agent-scope overlays over global candidates
         provider: 'agent-overlay-fixtures',
         source: 'project',
         rank: 900,
-        description: 'Agent-scope overlay version of the duplicate skill.',
+        description: 'Scoped copy. Long sentence.',
         content: 'SCOPED OVERLAY BODY SENTINEL',
       })],
       onList: call => overlayCalls.push(call),
@@ -70,4 +76,10 @@ test('native skill registry resolves agent-scope overlays over global candidates
   assert.ok(snapshot.skills.some(skill => skill.name === 'unique-global-workflow'), 'global candidates remain visible under an agent overlay');
   assert.ok(globalCalls.some(call => call.cwd === child.session.header.cwd && call.scope === child), 'the global provider receives delegated child cwd and scope');
   assert.ok(overlayCalls.some(call => call.cwd === child.session.header.cwd && call.scope === child), 'the scoped provider receives the exact delegated child context');
+
+  child.followup(userMessage('Show the child view.'));
+  await child.whenIdle();
+  const catalog = harness.adapter.requests.at(-1).messages.findLast(m => m.source?.kind === 'skill-catalog');
+  assert.equal(catalog.source.entries.find(e => e.name === 'shared-workflow').description, 'Scoped copy.');
+  assert.doesNotMatch(JSON.stringify(catalog), /Global version|Long sentence|SCOPED OVERLAY BODY/);
 });

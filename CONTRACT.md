@@ -1,5 +1,17 @@
 # Implementation contract
 
+## 0.3.2 当前约定
+
+版本范围见 `package.json`。Native 在工具步骤捕获前按当前 Agent 的作用域过滤。非 MCP 工具按预设常驻、按需或禁用，宿主的 `load_tools` 和 `deferLoading` 不进入本地加载。技能只精简持久化前的目录，保留原生 `skill` 和斜杠菜单。下方历史约定仅供参考，冲突时以本节与当前实现为准。
+
+`presets[id].magpieMode` 为 `auto`、`guide` 或 `host`，默认 `auto`，保存时省略默认字段。工具和 MCP 共用配置修订号。切换策略不会改变连接、工具实现或权限。PTC、冲突和关闭时沿用宿主声明。显式禁用仍受执行守卫约束。
+
+只有本机唯一匹配的 Magpie Hub、当前可见且同名同对象的发现入口、菜单和参数均符合条件，`auto` 才会将两个 Context7 快捷入口中未常驻的项转入本地发现。若公开所有权检查可用，还须通过该检查。静态匹配只作为呈现依据，不能证明所有权。`guide` 仅提示，`host` 沿用宿主 MCP 声明。`run_code` 提示仅用于已授权只读批处理。MisakaNet 只根据 Hub 菜单给出查询示例，不预取工具或验证账号。
+
+可通过 `tool_router_search` 和 `tool_router_load` 恢复快捷入口，按 Agent 计入本地预算。重新注册会使旧选择失效。候选中包含这些入口时不发送给外部 rerank。调用、审批和结果处理沿用原生工具。`sessions[].mcp` 分开记录路由状态和上次捕获的声明统计，只保留服务名、计数和字节数等摘要，不保存原始参数或调用结果。
+
+## 历史约定
+
 Node 24 ESM; no production dependency besides DSH peer services. Do not edit the real DSH profile or installation.
 
 Settings: `{version:1,budgetBytes:131072,rerank:{enabled:false,endpoint:'',model:'',timeoutMs:3000},presets:{[presetId]:{tools:{[toolName]:{mode:'eager'|'deferred'|'disabled',group?:string,aliases:string[]}},groups:[{id,name,description}]}}}`. Missing tool modes use `isCoreTool(name) ? 'eager' : 'deferred'`. Router entrypoints always eager. Configuration contains no API key. Settings are profile-local.

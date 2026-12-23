@@ -70,7 +70,7 @@ test('the exported apply callback is directly mountable under Cordis', async () 
     });
     assert(root.tools.get(SEARCH_TOOL));
     assert(root.tools.get(LOAD_TOOL));
-    assert(root.tools.get('skill_search'), 'the merged entry should register the native skill summary search hook');
+    assert.equal(root.tools.get('skill_search'), undefined);
     assert(root.get('toolRouter') instanceof Service);
     assert(root.get('toolRouter')?.controller);
     assert(root.get('skillRouter') instanceof Service);

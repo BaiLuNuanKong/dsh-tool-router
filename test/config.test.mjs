@@ -6,13 +6,18 @@ import { ConfigStore, defaultSettings, normalizeSettings } from '../src/config.m
 
 test('default settings are secret-free, rerank opt-in, and reject unknown/invalid data', () => {
   const value = defaultSettings();
+  assert.equal(normalizeSettings(value).routingEnabled, true);
+  assert.equal(normalizeSettings({ ...value, routingEnabled: false }).routingEnabled, false);
+  assert.throws(() => normalizeSettings({ ...value, routingEnabled: null }));
   assert.equal(value.rerank.enabled, false);
   assert.equal(value.budgetBytes, 131072);
   assert.throws(() => normalizeSettings({ ...value, apiKey: 'secret' }));
   assert.throws(() => normalizeSettings({ ...value, rerank: { ...value.rerank, apiKey: 'secret' } }));
   assert.throws(() => normalizeSettings({ ...value, rerank: { ...value.rerank, enabled: true } }));
   assert.throws(() => normalizeSettings({ ...value, rerank: { ...value.rerank, endpoint: 'file:///tmp/private' } }));
-  assert.throws(() => normalizeSettings({ ...value, rerank: { ...value.rerank, endpoint: 'https://key@example.com/rerank' } }));
+  const credentialUrl = new URL('https://example.invalid/rerank');
+  credentialUrl.username = 'test';
+  assert.throws(() => normalizeSettings({ ...value, rerank: { ...value.rerank, endpoint: credentialUrl.href } }));
 });
 test('atomic profile-owned save, persistent revisions, concurrent conflict and no patch rewrite', async () => {
   const dir = await mkdtemp(join(import.meta.dirname, '.store-'));
@@ -43,4 +48,20 @@ test('broken document is preserved and does not become a host startup exception'
     await assert.rejects(restarted.replace(defaultSettings(), 0));
     assert.equal(await readFile(store.path, 'utf8'), '{broken');
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('reading legacy settings leaves the file byte-for-byte unchanged', async t => {
+  const dir = await mkdtemp(join(import.meta.dirname, '.legacy-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new ConfigStore(dir);
+  const settings = { ...defaultSettings(), budgetBytes: 65000 };
+  await store.replace(settings, 0);
+  delete settings.routingEnabled;
+  const path = store.path;
+  const original = JSON.stringify({ revision: 1, settings });
+  await writeFile(path, original);
+  const reopened = new ConfigStore(dir);
+  assert.equal(reopened.get().routingEnabled, true);
+  assert.equal(reopened.get().budgetBytes, 65000);
+  assert.equal(await readFile(path, 'utf8'), original);
 });

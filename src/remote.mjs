@@ -18,8 +18,9 @@ class RemoteError extends Error {
 }
 
 function provideInvocationAccessor(ctx) {
-  if (Object.hasOwn(ctx.root.reflect.props, 'invocation')) return;
-  ctx.root.accessor('invocation', { get: () => undefined });
+  const root = ctx[ctx.constructor.root];
+  if (Object.hasOwn(root.reflect.props, 'invocation')) return;
+  root.accessor('invocation', { get: () => undefined });
 }
 
 function hostServiceBase(ctx) {
